@@ -182,6 +182,117 @@ public sealed class MergePlannerTests
         Assert.Equal(bundle.Files, MergePlan.FromJson(plan.ToJson()).Resources!.Files);
     }
 
+    [Fact]
+    public void Hevc_from_different_encoders_carries_its_own_parameter_sets()
+    {
+        var hevc = Hd with { Codec = "hevc", ExtradataHash = "MD5:a" };
+
+        var same = MergePlanner.Create(Analysis(Video("1.mp4", 60, hevc, Aac), Video("2.mp4", 60, hevc, Aac)), @"C:\out.mkv", null);
+        Assert.False(same.InBandHevc);
+        Assert.All(same.Segments, s => Assert.Equal(SegmentAction.Copy, s.Action));
+
+        var mixed = MergePlanner.Create(
+            Analysis(Video("1.mp4", 60, hevc, Aac), Video("2.mp4", 60, hevc with { ExtradataHash = "MD5:b" }, Aac), Video("3.mp4", 5, Hd, Aac)),
+            @"C:\out.mkv",
+            null);
+        Assert.True(mixed.InBandHevc);
+        Assert.Equal([SegmentAction.Remux, SegmentAction.Remux, SegmentAction.EncodeVideo], mixed.Segments.Select(s => s.Action));
+        Assert.Contains("hevc_mp4toannexb", mixed.Segments[0].Arguments!);
+        Assert.Contains("dump_extra", mixed.Segments[2].Arguments!);
+        Assert.All(mixed.Segments, s => Assert.Contains("hev1", s.Arguments!)); // hvc1 would drop them again
+        Assert.True(MergePlan.FromJson(mixed.ToJson()).InBandHevc);
+    }
+
+    [Fact]
+    public void He_aac_is_kept_only_when_every_lecture_has_it()
+    {
+        var he = Aac with { Profile = "HE-AAC" };
+        var lc = Aac with { Profile = "LC" };
+
+        var all = MergePlanner.Create(Analysis(Video("1.mp4", 60, Hd, he), Video("2.mp4", 60, Hd, he)), @"C:\out.mkv", null);
+        Assert.All(all.Segments, s => Assert.Equal(SegmentAction.Copy, s.Action));
+
+        // Our encoder writes LC, so the HE-AAC majority is what gets converted.
+        var mixed = MergePlanner.Create(Analysis(Video("1.mp4", 60, Hd, he), Video("2.mp4", 5, Hd, lc)), @"C:\out.mkv", null);
+        Assert.Equal([SegmentAction.EncodeAudio, SegmentAction.Copy], mixed.Segments.Select(s => s.Action));
+    }
+
+    [Fact]
+    public void Embedded_subtitles_fill_the_gaps_that_files_leave()
+    {
+        var withFile = Video("1.mkv", 10, Hd, Aac, ("en", @"C:\Course\1.en.srt"));
+        withFile = withFile with { Info = withFile.Info! with { EmbeddedSubtitleCount = 1, TextSubtitles = [new EmbeddedSubtitle(2, "en")] } };
+        var onlyEmbedded = Video("2.mkv", 10, Hd, Aac);
+        onlyEmbedded = onlyEmbedded with { Info = onlyEmbedded.Info! with { EmbeddedSubtitleCount = 2, TextSubtitles = [new EmbeddedSubtitle(3, "en"), new EmbeddedSubtitle(4, "tr")] } };
+
+        var plan = MergePlanner.Create(Analysis(withFile, onlyEmbedded), @"C:\out.mkv", null);
+
+        const string work = @"C:\out.mkv.tutorarchier-parts\";
+        Assert.Equal(["en", "tr"], plan.SubtitleTracks.Select(t => t.Language));
+        Assert.Equal([@"C:\Course\1.en.srt", work + "embedded-0002-3.srt"], plan.SubtitleTracks[0].Files);
+        Assert.Equal([null, work + "embedded-0002-4.srt"], plan.SubtitleTracks[1].Files);
+        Assert.Equal([3, 4], plan.Extractions!.Select(e => e.StreamIndex));
+        Assert.Equal(2, plan.StepCount); // the extraction and the join
+        Assert.Equal(plan.Extractions, MergePlan.FromJson(plan.ToJson()).Extractions);
+    }
+
+    [Fact]
+    public void Names_promised_to_queued_jobs_are_not_given_out_again()
+    {
+        var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { @"C:\nowhere\Kurs.mkv", @"C:\nowhere\Kurs (MKV)\01 a.mkv" };
+
+        Assert.Equal(@"C:\nowhere\Kurs (2).mkv", MergePlanner.DefaultOutputPath(@"C:\nowhere\Kurs", reserved: reserved));
+        Assert.Equal(@"C:\nowhere\Kurs.mp4", MergePlanner.DefaultOutputPath(@"C:\nowhere\Kurs", mp4: true, reserved));
+        Assert.Equal(@"C:\nowhere\Kurs (MKV 2)", MergePlanner.DefaultOutputFolder(@"C:\nowhere\Kurs", reserved: reserved));
+
+        // A subfolder called like the course, next to loose videos that take the course's name.
+        var plans = MergePlanner.CreatePerSubfolder(Analysis(Video("0.mp4", 5, Hd, Aac), Video(@"Course\1.mp4", 5, Hd, Aac)), @"C:\nowhere\Out", null);
+        Assert.Equal([@"C:\nowhere\Out\Course.mkv", @"C:\nowhere\Out\Course (2).mkv"], plans.Select(p => p.OutputPath));
+    }
+
+    [Fact]
+    public void Second_subtitle_of_a_language_goes_into_the_bundle()
+    {
+        var bundle = MergePlanner.Bundle(
+            Analysis(Video("1.mp4", 10, Hd, Aac, ("en", @"C:\Course\1.en.srt"), ("en", @"C:\Course\1.en.vtt"), ("tr", @"C:\Course\1.tr.srt"))), @"C:\Out");
+
+        Assert.Equal([@"C:\Course\1.en.vtt"], bundle!.Files);
+    }
+
+    [Theory]
+    [InlineData(180, null)]
+    [InlineData(178.5, null)] // a few frames short
+    [InlineData(150, null)] // the last lecture ends early: worth a warning, but nothing after it is missing
+    [InlineData(120, "3")] // ffmpeg couldn't open the last one
+    [InlineData(75, "2")]
+    [InlineData(60, "2")]
+    [InlineData(20, "1")]
+    public void A_join_that_stopped_early_names_the_lecture(double seconds, string? title)
+    {
+        var plan = MergePlanner.Create(Analysis(Video("1.mp4", 60, Hd, Aac), Video("2.mp4", 60, Hd, Aac), Video("3.mp4", 60, Hd, Aac)), @"C:\out.mkv", null);
+
+        Assert.Equal(title, MergeRunner.CutShortAt(plan, TimeSpan.FromSeconds(seconds))?.Title);
+    }
+
+    [Fact]
+    public void A_name_taken_meanwhile_gets_a_number()
+    {
+        var folder = Directory.CreateTempSubdirectory("tutorarchier-move").FullName;
+        try
+        {
+            var target = Path.Combine(folder, "Kurs.mkv");
+            File.WriteAllText(target, "someone else's");
+            File.WriteAllText(Path.Combine(folder, "joined"), "ours");
+
+            Assert.Equal(Path.Combine(folder, "Kurs (2).mkv"), MergeRunner.MoveToFreeName(Path.Combine(folder, "joined"), target));
+            Assert.Equal("someone else's", File.ReadAllText(target));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     private static FolderAnalysis Analysis(params AnalyzedVideo[] videos) => new(@"C:\Course", videos, [], [], []);
 
     private static AnalyzedVideo Video(string relative, double seconds, VideoStreamInfo? video, AudioStreamInfo? audio, params (string Language, string Path)[] subtitles)

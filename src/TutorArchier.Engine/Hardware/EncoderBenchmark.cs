@@ -80,11 +80,14 @@ public sealed class EncoderBenchmark(FfmpegRunner runner, ILogger<EncoderBenchma
             // Budget elapsed: the expected way for a looped benchmark to end.
         }
 
-        if (first is not { } start || last is not { } end || end.Seconds - start.Seconds < 1)
+        // A slow encoder (x265 on a busy machine) may barely get going within the budget. Counting its start-up makes
+        // the number a little low, which still beats having no estimate at all.
+        if ((last ?? first) is not { } end || end.Seconds <= 0)
         {
-            logger.LogWarning("Benchmark for {Encoder} produced too few samples", encoder.Id);
+            logger.LogWarning("Benchmark for {Encoder} produced no samples", encoder.Id);
             return null;
         }
+        var start = first is { } early && end.Seconds - early.Seconds >= 1 ? early : (Seconds: 0, Frame: 0);
 
         var fps = (end.Frame - start.Frame) / (end.Seconds - start.Seconds);
         logger.LogInformation("Benchmark {Encoder}: {Fps:F1} fps", encoder.Id, fps);

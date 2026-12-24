@@ -42,6 +42,7 @@ public sealed partial class JobRow(JobRecord job, JobScheduler scheduler) : Obse
         JobStatus.Queued => (StatusKind.Pending, "Sırada"),
         JobStatus.Running => (StatusKind.Running, "Çalışıyor"),
         JobStatus.Paused => (StatusKind.Info, "Duraklatıldı"),
+        JobStatus.Completed when job.Error is not null => (StatusKind.Warning, "Uyarıyla tamamlandı"),
         JobStatus.Completed => (StatusKind.Success, "Tamamlandı"),
         JobStatus.Failed => (StatusKind.Danger, "Başarısız"),
         _ => (StatusKind.None, "İptal edildi"),
@@ -58,6 +59,7 @@ public sealed partial class JobRow(JobRecord job, JobScheduler scheduler) : Obse
     public partial string Detail { get; set; } = job.Status switch
     {
         JobStatus.Failed => job.Error ?? "Bilinmeyen hata",
+        JobStatus.Completed when job.Error is { } warnings => $"{warnings}\nOrijinal dosyaları silmeden önce videoda bu yerlere bak.",
         JobStatus.Completed => $"Eklendi: {UiCulture.FormatDateTime(job.CreatedAt)}",
         JobStatus.Cancelled => "İş iptal edildi; ara dosyalar silindi.",
         _ => $"{job.CompletedSteps} / {job.TotalSteps} adım tamamlandı",
@@ -76,10 +78,23 @@ public sealed partial class JobRow(JobRecord job, JobScheduler scheduler) : Obse
     private void Resume() => scheduler.Resume(Id);
 
     [RelayCommand]
-    private void Cancel() => scheduler.Cancel(Id);
+    private void Cancel()
+    {
+        if (ConfirmLoss("İş iptal edilsin mi?"))
+            scheduler.Cancel(Id);
+    }
 
     [RelayCommand]
-    private void Remove() => scheduler.Remove(Id);
+    private void Remove()
+    {
+        if (ConfirmLoss("İş listeden kaldırılsın mı?"))
+            scheduler.Remove(Id);
+    }
+
+    /// <summary>The buttons sit next to "Duraklat"; one slip shouldn't throw away hours of encoding.</summary>
+    private bool ConfirmLoss(string question) =>
+        !CanCancel || Progress <= 0
+        || Confirm.Ask($"{question}\n\n{Name}: şimdiye kadar hazırlanan ara dosyalar (%{Progress:0}) silinir. Sonra devam etmek istiyorsan bunun yerine Duraklat'ı kullan.");
 
     [RelayCommand]
     private void Open() => Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{OutputPath}\"") { UseShellExecute = true });

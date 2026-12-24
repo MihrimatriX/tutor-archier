@@ -11,7 +11,8 @@ public enum JobStatus
 }
 
 /// <summary>A queued merge. The plan is opaque JSON owned by the engine, so a resumed job runs exactly what was queued.</summary>
-/// <param name="CompletedSteps">Steps whose output is on disk; a resume starts at this index.</param>
+/// <param name="CompletedSteps">How many steps have their output on disk; a resume skips those.</param>
+/// <param name="Error">Why it failed; on a completed job, warnings about the result, one per line.</param>
 public sealed record JobRecord(
     long Id,
     string Name,

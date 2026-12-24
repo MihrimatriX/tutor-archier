@@ -34,11 +34,28 @@ namespace TutorArchier.UI;
 
 public partial class App : Application
 {
+    private SingleInstance? _instance;
     private IHost? _host;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // Before the log and the database are opened: both belong to the instance that's already running.
+        _instance = SingleInstance.Claim();
+        if (!_instance.IsFirst)
+        {
+            if (!SingleInstance.TryHandOver(FolderArgument(e.Args)))
+            {
+                MessageBox.Show(
+                    "TutorArchier zaten açık ama yanıt vermiyor. Yeni kapattıysan birkaç saniye sonra yeniden dene.",
+                    "TutorArchier",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            Shutdown();
+            return;
+        }
+
         ConfigureLogging();
         HookUnhandledExceptions();
         ChainMouseWheel();
@@ -67,8 +84,10 @@ public partial class App : Application
             _host.Services.GetRequiredService<JobNotifier>().Start();
 
             // "TutorArchier.exe <folder>" (shortcuts, Open with) starts with that folder selected.
-            if (e.Args.FirstOrDefault(Directory.Exists) is { } folder)
-                _host.Services.GetRequiredService<WorkspaceState>().SelectedFolder = Path.GetFullPath(folder);
+            var workspace = _host.Services.GetRequiredService<WorkspaceState>();
+            if (FolderArgument(e.Args) is { } folder)
+                workspace.SelectedFolder = folder;
+            _instance.Listen(later => UiDispatcher.Post(() => OnStartedAgain(window, workspace, later)));
             Log.Information("TutorArchier started");
         }
         catch (Exception ex)
@@ -92,7 +111,25 @@ public partial class App : Application
             _host.Dispose();
         }
         Log.CloseAndFlush();
+        // Last: a new instance may only start on the database once this one is done with it.
+        _instance?.Dispose();
         base.OnExit(e);
+    }
+
+    private static string? FolderArgument(string[] args) =>
+        args.FirstOrDefault(Directory.Exists) is { } folder ? Path.GetFullPath(folder) : null;
+
+    /// <summary>The exe was started again while this window is open: come forward and open the folder it was given.</summary>
+    private static void OnStartedAgain(Window window, WorkspaceState workspace, string folder)
+    {
+        if (window.WindowState == WindowState.Minimized)
+            window.WindowState = WindowState.Normal;
+        window.Activate();
+        if (folder.Length > 0 && Directory.Exists(folder))
+        {
+            workspace.SelectedFolder = folder;
+            _ = workspace.AnalyzeAsync();
+        }
     }
 
     private static IHost BuildHost()

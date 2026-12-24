@@ -141,6 +141,80 @@ public sealed class MergeIntegrationTests : IDisposable
     }
 
     [FfmpegFact]
+    public async Task Embedded_subtitles_land_on_the_joined_timeline()
+    {
+        var ffmpeg = TestFfmpeg.Locate(new FfmpegLocator(_runner, NullLogger<FfmpegLocator>.Instance));
+        var course = Directory.CreateDirectory(Path.Combine(_work, "Embedded")).FullName;
+        await ClipAsync(ffmpeg.FfmpegPath, Path.Combine(course, "01 a.mkv"), "320x240", 2);
+        var clip = Path.Combine(_work, "clip.mkv");
+        await ClipAsync(ffmpeg.FfmpegPath, clip, "320x240", 2);
+        var srt = Path.Combine(_work, "sub.srt");
+        File.WriteAllText(srt, "1\n00:00:00,500 --> 00:00:01,500\nMerhaba\n");
+        var mux = await _runner.RunAsync(ffmpeg.FfmpegPath,
+            ["-v", "error", "-y", "-i", clip, "-i", srt, "-map", "0", "-map", "1", "-c", "copy", "-metadata:s:s:0", "language=tur", Path.Combine(course, "02 b.mkv")]);
+        Assert.True(mux.Success, mux.StdErr);
+
+        var plan = await PlanAsync(ffmpeg, course);
+        Assert.Single(plan.Extractions!);
+        var result = await new MergeRunner(_runner, NullLogger<MergeRunner>.Instance).RunAsync(ffmpeg, plan, _ => { }, _ => { });
+
+        Assert.Empty(result.Warnings);
+        var cues = await _runner.RunAsync(ffmpeg.FfmpegPath, ["-v", "error", "-i", result.OutputPath, "-map", "0:s:m:language:tur", "-f", "srt", "-"]);
+        Assert.Contains("Merhaba", cues.StdOut);
+        var start = TimeSpan.Parse(cues.StdOut.Split('\n')[1].Split(' ')[0].Replace(',', '.'), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(start.TotalSeconds, 2.4, 2.7); // 0.5 s into lecture 2
+    }
+
+    [FfmpegFact]
+    public async Task Hevc_lectures_from_different_encoder_settings_decode_after_the_join()
+    {
+        var ffmpeg = TestFfmpeg.Locate(new FfmpegLocator(_runner, NullLogger<FfmpegLocator>.Instance));
+        var course = Directory.CreateDirectory(Path.Combine(_work, "Hevc")).FullName;
+        // Far enough apart that decoding one with the other's header loses every frame; milder pairs happen to work.
+        string[] settings = ["ctu=64:min-cu-size=8:amp=1:rect=1:sao=1", "ctu=16:min-cu-size=16:bframes=0:ref=1:sao=0:tskip=1:weightp=0"];
+        for (var i = 0; i < settings.Length; i++)
+        {
+            var clip = await _runner.RunAsync(ffmpeg.FfmpegPath,
+                [
+                    "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x480:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2",
+                    "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:" + settings[i], "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-c:a", "aac", "-ac", "2",
+                    Path.Combine(course, $"0{i + 1}.mp4"),
+                ]);
+            Assert.True(clip.Success, clip.StdErr);
+        }
+
+        var plan = await PlanAsync(ffmpeg, course);
+        Assert.True(plan.InBandHevc);
+        var result = await new MergeRunner(_runner, NullLogger<MergeRunner>.Instance).RunAsync(ffmpeg, plan, _ => { }, _ => { });
+
+        var decode = await _runner.RunAsync(ffmpeg.FfmpegPath, ["-v", "error", "-i", result.OutputPath, "-map", "0:v:0", "-f", "null", "-"]);
+        Assert.Equal("", decode.StdErr.Trim());
+    }
+
+    [FfmpegFact]
+    public async Task A_lecture_that_became_unreadable_fails_the_job_instead_of_cutting_the_video()
+    {
+        var ffmpeg = TestFfmpeg.Locate(new FfmpegLocator(_runner, NullLogger<FfmpegLocator>.Instance));
+        var course = Directory.CreateDirectory(Path.Combine(_work, "Broken")).FullName;
+        foreach (var name in new[] { "01 a.mp4", "02 b.mp4", "03 c.mp4" })
+            await ClipAsync(ffmpeg.FfmpegPath, Path.Combine(course, name), "160x120", 6);
+        var plan = await PlanAsync(ffmpeg, course);
+        // Its index sits at the end of the file, so half of it is unreadable. ffmpeg itself reports success here.
+        using (var file = File.OpenWrite(Path.Combine(course, "02 b.mp4")))
+            file.SetLength(file.Length / 2);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            new MergeRunner(_runner, NullLogger<MergeRunner>.Instance).RunAsync(ffmpeg, plan, _ => { }, _ => { }));
+        Assert.False(File.Exists(plan.OutputPath));
+    }
+
+    private async Task<MergePlan> PlanAsync(Core.Hardware.FfmpegInfo ffmpeg, string course)
+    {
+        var analyzer = new FolderAnalyzer(new MediaProber(_runner, new MemoryProbeCache(), NullLogger<MediaProber>.Instance), NullLogger<FolderAnalyzer>.Instance);
+        return MergePlanner.Create(await analyzer.AnalyzeAsync(course, ffmpeg.FfprobePath), MergePlanner.DefaultOutputPath(course), hardware: null);
+    }
+
+    [FfmpegFact]
     public async Task Still_is_a_320_px_jpeg_made_once_per_video()
     {
         var ffmpeg = TestFfmpeg.Locate(new FfmpegLocator(_runner, NullLogger<FfmpegLocator>.Instance));

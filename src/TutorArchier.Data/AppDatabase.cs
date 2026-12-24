@@ -45,6 +45,8 @@ public sealed class AppDatabase
             created_at      INTEGER NOT NULL
         );
         """,
+        // Probe results gained codec header hashes, audio profiles and embedded subtitles; the cached ones lack them.
+        "DELETE FROM probe_cache;",
     ];
 
     private readonly string _connectionString;

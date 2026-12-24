@@ -1,8 +1,11 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
+using TutorArchier.Core;
 using TutorArchier.Core.Hardware;
 using TutorArchier.Core.Settings;
 using TutorArchier.Engine.Hardware;
@@ -58,6 +61,14 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         new(AppTheme.Dark, "Koyu"),
         new(AppTheme.Light, "Açık"),
     ];
+
+    /// <summary>"TutorArchier 1.0.0"; the build metadata after "+" (the commit) is left out.</summary>
+    public string AppVersion { get; } =
+        $"TutorArchier {Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]}";
+
+    [RelayCommand]
+    private static void OpenLogs() =>
+        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{AppPaths.LogsDirectory}\"") { UseShellExecute = true });
 
     // ffmpeg
     [ObservableProperty]

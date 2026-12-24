@@ -37,7 +37,9 @@ public sealed class JobNotifier(JobScheduler scheduler, INavigationService navig
             if (before == job.Status || watching)
                 continue;
 
-            if (job.Status == JobStatus.Completed)
+            if (job.Status == JobStatus.Completed && job.Error is not null)
+                Show("Birleştirme uyarıyla bitti", $"{job.Name} hazır, ama bakman gereken bir şey var.", BalloonIcon.Warning);
+            else if (job.Status == JobStatus.Completed)
                 Show("Birleştirme bitti", $"{job.Name} hazır.", BalloonIcon.Info);
             else if (job.Status == JobStatus.Failed)
                 Show("Birleştirme başarısız", $"{job.Name}: {job.Error}", BalloonIcon.Error);

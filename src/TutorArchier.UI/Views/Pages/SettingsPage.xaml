@@ -271,6 +271,19 @@
                                 Kind="Info"
                                 Text="Değişiklik uygulama yeniden başlatılınca geçerli olur."
                                 Visibility="{Binding RestartRequired, Converter={StaticResource BoolToVisibility}}" />
+
+      <!-- About: the version to quote and the logs to look at when something goes wrong. -->
+      <TextBlock Style="{StaticResource Text.Section}" Text="Hakkında" />
+      <ui:CardControl Padding="16,14" Icon="{ui:SymbolIcon Info24}">
+        <ui:CardControl.Header>
+          <StackPanel Margin="0,0,24,0">
+            <TextBlock Style="{StaticResource Text.Body}" Text="{Binding AppVersion}" />
+            <TextBlock Style="{StaticResource Text.Caption}"
+                       Text="Bir iş hata verirse ayrıntısı günlük dosyasında yazar. Uygulama FFmpeg kullanır (gyan.dev derlemesi, GPLv3)." />
+          </StackPanel>
+        </ui:CardControl.Header>
+        <ui:Button Command="{Binding OpenLogsCommand}" Content="Günlükleri aç" Icon="{ui:SymbolIcon FolderOpen24}" />
+      </ui:CardControl>
     </StackPanel>
   </ScrollViewer>
 </Page>

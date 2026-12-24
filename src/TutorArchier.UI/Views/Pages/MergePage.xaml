@@ -179,7 +179,9 @@
                   <ui:Button Grid.Column="2" VerticalAlignment="Center" Command="{Binding ChangeOutputCommand}" Content="Değiştir" Icon="{ui:SymbolIcon Edit24}" />
                 </Grid>
                 <controls:StatusIndicator Margin="56,12,0,0" Kind="Warning" Text="{Binding SpaceWarning}" Visibility="{Binding SpaceWarning, Converter={StaticResource NullToVisibility}}" />
+                <controls:StatusIndicator Margin="56,12,0,0" Kind="Warning" Text="{Binding LocationWarning}" Visibility="{Binding LocationWarning, Converter={StaticResource NullToVisibility}}" />
                 <controls:StatusIndicator Margin="56,12,0,0" Kind="Warning" Text="{Binding SkippedText}" Visibility="{Binding SkippedText, Converter={StaticResource NullToVisibility}}" />
+                <controls:StatusIndicator Margin="56,12,0,0" Kind="Warning" Text="{Binding DroppedText}" Visibility="{Binding DroppedText, Converter={StaticResource NullToVisibility}}" />
               </StackPanel>
             </StackPanel>
           </Border>

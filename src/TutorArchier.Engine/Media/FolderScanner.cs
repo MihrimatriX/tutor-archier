@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 
 namespace TutorArchier.Engine.Media;
 
@@ -8,7 +7,7 @@ public sealed record SubtitleFile(string FullPath, string Language);
 
 public sealed record ScannedVideo(string FullPath, string RelativePath, IReadOnlyList<SubtitleFile> Subtitles);
 
-/// <param name="UnsupportedSubtitles">ASS/SSA and image subtitles: found, but not merged.</param>
+/// <param name="UnsupportedSubtitles">Image subtitles: found, but not merged.</param>
 /// <param name="OtherFiles">Everything else (PDFs, code, images…): never merged, but bundled as resources.</param>
 public sealed record ScanResult(
     IReadOnlyList<ScannedVideo> Videos,
@@ -16,8 +15,8 @@ public sealed record ScanResult(
     IReadOnlyList<string> UnsupportedSubtitles,
     IReadOnlyList<string> OtherFiles);
 
-/// <summary>Finds videos and their subtitle files in a folder tree. Reads names only; never opens a file.</summary>
-public static partial class FolderScanner
+/// <summary>Finds videos and their subtitle files in a folder tree by name. Only ".ts" files are opened, see <see cref="IsTransportStream"/>.</summary>
+public static class FolderScanner
 {
     /// <summary>Merge work folders end with this; skipped so a merge in progress never scans itself.</summary>
     public const string WorkDirectorySuffix = ".tutorarchier-parts";
@@ -27,11 +26,11 @@ public static partial class FolderScanner
         ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts", ".flv", ".wmv", ".mpg", ".mpeg",
     };
 
-    private static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) { ".srt", ".vtt" };
+    private static readonly HashSet<string> SubtitleExtensions = new(StringComparer.OrdinalIgnoreCase) { ".srt", ".vtt", ".ass", ".ssa" };
 
     private static readonly HashSet<string> UnsupportedSubtitleExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".ass", ".ssa", ".sub", ".idx", ".sup",
+        ".sub", ".idx", ".sup",
     };
 
     public static ScanResult Scan(string root)
@@ -44,11 +43,32 @@ public static partial class FolderScanner
         };
         var files = Directory.EnumerateFiles(root, "*", options)
             .Where(path => !path.Contains(WorkDirectorySuffix + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
-        return Match(root, files);
+        return Match(root, files, IsTransportStream);
+    }
+
+    /// <summary>
+    /// Programming courses ship TypeScript next to their videos, sometimes a whole node_modules of it, and each of those
+    /// ".ts" files would be probed and reported as an unreadable video. MPEG-TS packets are 188 bytes and start with 0x47.
+    /// </summary>
+    internal static bool IsTransportStream(string path)
+    {
+        const int packet = 188;
+        const byte sync = 0x47;
+        try
+        {
+            using var file = File.OpenRead(path);
+            var head = new byte[packet + 1];
+            return file.ReadAtLeast(head, head.Length, throwOnEndOfStream: false) == head.Length && head[0] == sync && head[packet] == sync;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true; // can't tell; the probe will say what's wrong with it
+        }
     }
 
     /// <summary>Pairs each subtitle with the video whose name it starts with, e.g. "01 Intro.mp4" ← "01 Intro.en.srt".</summary>
-    internal static ScanResult Match(string root, IEnumerable<string> files)
+    /// <param name="isTransportStream">Decides whether a ".ts" file is a video; null takes them all as videos.</param>
+    internal static ScanResult Match(string root, IEnumerable<string> files, Func<string, bool>? isTransportStream = null)
     {
         var videos = new List<string>();
         var subtitles = new List<string>();
@@ -57,7 +77,9 @@ public static partial class FolderScanner
         foreach (var path in files)
         {
             var extension = Path.GetExtension(path);
-            if (VideoExtensions.Contains(extension))
+            if (extension.Equals(".ts", StringComparison.OrdinalIgnoreCase) && isTransportStream?.Invoke(path) == false)
+                others.Add(path);
+            else if (VideoExtensions.Contains(extension))
                 videos.Add(path);
             else if (SubtitleExtensions.Contains(extension))
                 subtitles.Add(path);
@@ -84,15 +106,15 @@ public static partial class FolderScanner
             if (owner.Video is null)
                 orphans.Add(subtitle);
             else
-                byVideo[owner.Video].Add(new SubtitleFile(subtitle, DetectLanguage(name[owner.Base.Length..])));
+                byVideo[owner.Video].Add(new SubtitleFile(subtitle, SubtitleLanguage.FromFileName(name[owner.Base.Length..])));
         }
 
         var scanned = videos
             .Select(v => new ScannedVideo(
                 v,
                 Path.GetRelativePath(root, v),
-                // SRT before VTT, so the plan picks SRT when a lecture ships both for one language.
-                byVideo[v].OrderBy(s => Path.GetExtension(s.FullPath).Equals(".srt", StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList()))
+                // SRT before VTT before ASS, so the plan picks the simplest when a lecture ships several for one language.
+                byVideo[v].OrderBy(s => Path.GetExtension(s.FullPath).ToUpperInvariant() switch { ".SRT" => 0, ".VTT" => 1, _ => 2 }).ToList()))
             .OrderBy(v => v.RelativePath, ExplorerOrder.Instance)
             .ToList();
 
@@ -103,28 +125,7 @@ public static partial class FolderScanner
             others.Order(ExplorerOrder.Instance).ToList());
     }
 
-    /// <summary>"_en", ".English", " [tr]", "-eng-US" → language code; anything unrecognised → "".</summary>
-    internal static string DetectLanguage(string suffix)
-    {
-        foreach (var token in LanguageTokens().Matches(suffix).Select(m => m.Value.ToLowerInvariant()))
-        {
-            switch (token)
-            {
-                case "en" or "eng" or "english" or "ingilizce":
-                    return "en";
-                case "tr" or "tur" or "turkish" or "turkce" or "türkçe":
-                    return "tr";
-                case { Length: 2 }:
-                    return token;
-            }
-        }
-        return "";
-    }
-
     private static bool IsSeparator(char c) => c is '.' or '_' or '-' or ' ' or '[' or '(';
-
-    [GeneratedRegex(@"\p{L}+")]
-    private static partial Regex LanguageTokens();
 
     /// <summary>Windows Explorer's ordering: "Lecture 2" before "Lecture 10", case-insensitive.</summary>
     public sealed class ExplorerOrder : IComparer<string>

@@ -1,6 +1,6 @@
 # TutorArchier — Memory Bank
 
-Son güncelleme: 2026-10-22 (uçtan uca deneme, sessiz çoğunluk hatası, GitHub Pages, site güncellemesi). Her önemli adımdan sonra güncellenir; yeni bir oturum buradan devam eder.
+Son güncelleme: 2026-12-24 (1.0: içerik kaybı denetimleri, ASS + gömülü altyazı, karışık HEVC; testler ve arayüz denemesi yapıldı). Her önemli adımdan sonra güncellenir; yeni bir oturum buradan devam eder.
 
 ## Ürün
 
@@ -21,6 +21,7 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
 | 1 · Analiz | Klasör tarama, ffprobe (+ `probe_cache`), altyazı–video eşleştirme ve dil tespiti, istatistik, sorunlu dosyalar | ✅ |
 | 2 · Birleştir + Kuyruk | Birleştirme planı (kopyala/remux/ses/video kodla), chapter, altyazı kaydırma, SQLite kuyruk, duraklat/devam | ✅ |
 | 3 · Arşiv modu | Birleştir'de "Sıkıştırarak arşivle": HEVC 10-bit, VMAF ile kalite araması, boyut tahmini (kapsam kullanıcıyla 2026-10-10'da seçildi) | ✅ |
+| 4 · 1.0 | Sonuç denetimi ve uyarılar, ASS + gömülü altyazı, karışık HEVC, tek örnek, uyku engeli, onaylar | ✅ |
 
 ## Kod haritası
 
@@ -29,10 +30,11 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
 - `src/TutorArchier.Engine`
   - `Ffmpeg/` runner, locator, installer, progress parser, child-process job
   - `Hardware/` encoder katalog/test/benchmark, `HardwareService` (ffmpeg + rapor sahibi)
-  - `Media/` `FolderScanner`, `MediaProber`, `SubtitleFiles`, `FolderAnalyzer`
+  - `Media/` `FolderScanner`, `MediaProber`, `SubtitleFiles`, `SubtitleLanguage` (dil kodları tek yerde), `FolderAnalyzer`
   - `Merge/` `MergePlan` + `MergePlanner`, `MergeRunner`, `JobScheduler`, `QualitySearch` (arşiv modu VMAF araması)
 - `src/TutorArchier.UI` — WPF; `Themes/` token + stiller, `ViewModels/`, `Views/Pages/`
   - `Services/WorkspaceState` seçili klasörü ve analizini tutar; Ana sayfa, Analiz ve Birleştir paylaşır
+  - `Services/SingleInstance` (mutex + named pipe), `Services/SleepBlocker` (iş sürerken uyku engeli)
   - Sayfalar singleton; her gösterimde `Loaded` → `OnShownAsync()` (analiz yoksa başlatır)
   - `TutorArchier.exe "<klasör>"` klasör seçili açılır (test ve "Birlikte aç" için)
 - `tests/TutorArchier.Tests` — xUnit; `Integration/` ffmpeg gerektirir (`[FfmpegFact]`)
@@ -64,7 +66,31 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
 - **Concat demuxer tuzakları**: (1) Tüm dosyaları ilk dosyanın time base'inde okur → hazırlanan segmentler hedef time
   base'de yazılır (MP4 `-video_track_timescale N` veya MKV 1/1000; üretilemiyorsa hepsi MKV'ye remux). (2) Akışları
   index ile eşler → layout video 0, ses 1 şart, değilse remux. (3) H.264 parametre setleri `auto_convert` ile in-band;
-  HEVC için yok (ponytail notu `MergeRunner.ConcatList`).
+  HEVC için yok → "Karışık HEVC". (4) Açılamayan ya da okunamayan parçada onu ve sonrasını atlar, ffmpeg yine de
+  **çıkış kodu 0** verir → "Sonuç denetimi".
+- **Sonuç denetimi** (2026-12-24): İçerik kaybı en kötü hata sınıfı olduğu için ffmpeg'in başarı koduna güvenilmez.
+  Her hazırlanan parçanın ve birleşik dosyanın süresi ffprobe ile ölçülür (`MergeRunner.LengthAsync`; kap süresi değil,
+  en uzun video/ses akışı, çünkü altyazı süreyi uzatabilir). `CutShortAt` yarıda kalan dersi bulursa iş hata verir ve
+  çıktı yerine taşınmaz. Tolerans 3 sn. Küçük eksikler uyarı olur: iş klasöründe `warnings.txt` (devam edince
+  kaybolmasın), sonra `jobs.error`; tamamlanmış işte dolu `Error` = "Uyarıyla tamamlandı". ffmpeg'in `-progress`
+  çıktısı ölçü olarak kullanılmadı: kısa adımlarda geriden gelir, yanlış uyarı üretir. **Bilinen boşluk:** ortadaki
+  kopyalanan yarım bir MKV, süresi açıkça verildiği için sessiz bir boşluk bırakabilir ve saptanmaz.
+- **Karışık HEVC** (2026-12-24): `probe_cache`'teki `ExtradataHash` (`-show_data_hash md5`) dersler arasında farklıysa
+  plan `InBandHevc` olur: kopyalar `hevc_mp4toannexb`, kodlananlar `dump_extra` ile hazırlanır. Parçalar ve MP4 çıktı
+  **`hev1`** etiketli olmalı: MP4 yazıcı `hvc1`'de akış içi parametre setlerini siler, kopya da kaynağın `hvc1`
+  etiketini korur (FFmpeg 8.1 `movenc.c`). Ölçüldü: iki uyumsuz dersin birleşiminde `hev1` olmadan 120 karenin 60'ı
+  kayboluyor, `hev1` ile hepsi kaynakla aynı (x265+x265 ve x265+NVENC). Yalnızca hafif farklı ayarlar (bframes, ref)
+  hatasız çözülüyor; test bu yüzden bilerek uzak ayarlar kullanır. Bedeli: karışık HEVC MP4 bazı Apple/TV
+  oynatıcılarda açılmayabilir; MKV'de bu sorun yok.
+- **HE-AAC** (2026-12-24): `AudioProfile` yalnızca HE-AAC için imzaya girer. Kursun tamamı HE-AAC değilse hedef LC olur;
+  tek AAC başlığı altında karışırlarsa ses yanlış hızda/boğuk çalar.
+- **Çıktı adları** (2026-12-24): Çıktı önce iş klasöründe `joined.*`, en son `MoveToFreeName`; ad bu arada dolduysa
+  numara alır, hiçbir şeyin üzerine yazılmaz. Plan yapılırken kuyruktaki işlerin adları da dolu sayılır
+  (`JobScheduler.ReservedPaths`), aynı klasör art arda eklenince çakışmasın.
+- **`.ts` uzantısı**: TypeScript dosyaları MPEG-TS sanılıp "okunamayan video" oluyordu; içeriğe bakılır
+  (`FolderScanner.IsTransportStream`), değilse ek dosya sayılır.
+- **Tek örnek** (2026-12-24): İki pencere aynı kuyruğu iki kez çalıştırırdı. İkinci açılış klasör argümanını pipe ile
+  ilkine verip kapanır.
 - **Şeffaf kalite** (kayıpsız modda uyumsuz dersler için): NVENC CQ 19, AMF QP 18, x264 CRF 17, x265 CRF 18. Pascal HEVC NVENC'te
   B-frame yok; `EncoderCapability.BFrames` makine başına ölçülür.
 - **Arşiv modu** (`MergePlanner.Create(..., archiveQuality)`): hedef HEVC `yuv420p10le` (donanımda `p010le`),
@@ -106,8 +132,12 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
   libvmaf `n_threads` = çekirdek / 2. İşler kuyrukta hâlâ tek tek.
 - **Concat + AAC**: Ses tam AAC çerçevesine denk gelmezse sınırlarda <1 ms "non monotonically increasing dts" uyarısı
   çıkar, düz kayıpsız concat'te bile. Zararsız; hata sanıp kovalama.
-- **Altyazı**: SRT/VTT okunur, SRT yazılır. UTF-8 değilse Windows-1254. Dil dosya adından (`.en`, `_tr`, `[Turkish]`).
-  Dil başına tek track; o dilde altyazısı olmayan derslerde boşluk; ders sonunu aşan cue kesilir.
+- **Altyazı**: SRT/VTT/ASS okunur, SRT yazılır (ASS'in stili bilerek atılır: farklı derslerin stilleri tek track'te
+  birleşmez). UTF-16 BOM'dan tanınır; UTF-8 değilse Windows-1254. Dil dosya adından (`.en`, `_tr`, `[Turkish]`).
+  Dil başına tek track; o dilde altyazısı olmayan derslerde boşluk; ders sonunu aşan cue kesilir. Aynı dilde birden
+  fazla dosyada SRT > VTT > ASS, kalanlar zip'e. Videonun içindeki metin altyazı, o dilde dosya yoksa kullanılır:
+  `Extractions` hazırlık adımı SRT'ye çıkarır. Yalnızca bilinen biçim etiketleri silinir; `<div>`, `List<string>`
+  metinde kalır (yazılım kursları).
 - **Kuyruk**: `jobs` tablosu (plan JSON + `completed_steps`). Adım = her hazırlanan segment + son birleştirme.
   Uygulama kapanınca yarıda kalan iş açılışta kaldığı adımdan otomatik sürer. Ara dosyalar çıktının yanında
   `<çıktı>.tutorarchier-parts`.
@@ -152,7 +182,15 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
 - Kod stili: yorumlar İngilizce ve "neden" anlatır; arayüz metinleri Türkçe; `ponytail:` yorumları bilinçli kısayollar
 - `README.md` (Türkçe, kullanıcıya dönük): özellik, altyazı adlandırma, çıktı yeri ya da ölçüm değişince güncelle
 
-## Doğrulama durumu (2026-10-10)
+## Doğrulama durumu
+
+- **1.0 (2026-12-24):** 102 test geçti (ffmpeg 8.1 ile, Debug ve Release), 0 uyarı. Karışık HEVC testi, düzeltme
+  kaldırılınca kırılıyor. Paketlenen exe (280 MB) uygulama verisi yokken denendi: ffmpeg açıldı, donanım testi çalıştı.
+  Demo kurs → 2 MKV + zip; ASS ve gömülü altyazı doğru ana kaydı, `List<string>` korundu, `.ts` kodu video sayılmadı.
+  Uygulama açıkken ikinci açılış klasörü ilk pencereye verdi. Arşiv işi (4 × 3 dk 1080p): Duraklat/Devam et, iş
+  sürerken kapatma (Hayır → sürer, Evet → ffmpeg de kapanır), yeniden açınca kendiliğinden devam; biten dersler
+  yeniden kodlanmadı.
+- 1.0'da elle denenmedi: gerçek kurslar, uyku engeli, "Uyarıyla tamamlandı" görünümü, HE-AAC, arayüzden MP4.
 
 - 60 test (Release'te ffmpeg PATH'te değilse 7'si atlanır). `MergeIntegrationTests` gerçek ffmpeg ile klip üretir, analiz →
   plan → yarıda kes → kaldığı yerden devam → MKV'yi ffprobe ile doğrular (chapter, `eng`/`tur`, süre, 1254 → UTF-8).
@@ -198,25 +236,27 @@ sonuç (içerik kaybı en kötü hata sınıfı), kendi donanımında hız, en s
 
 ## Açık işler (sıradaki)
 
-0. Site yayında: https://mihrimatrix.github.io/tutor-archier/ (2026-10-22). Geçmiş tek commit'e indirilip
+0. `v1.0.0` 2026-12-24'te etiketlendi (kullanıcı onayıyla). Sıradaki: gerçek kurslarla deneme.
+   Site yayında: https://mihrimatrix.github.io/tutor-archier/ (2026-10-22). Geçmiş tek commit'e indirilip
    force-push ediliyor (kullanıcı isteği); yeni kök commit'te `paths` filtreli Pages workflow'u tetiklenmiyor,
    `gh workflow run Pages` ile elle çalıştır.
    Site 2026-10-22 akşamı README ile eşitlendi (Analiz, MP4, sessiz ders, kuyruk bildirimi; `shots/analysis.png` yeni,
    `merge.png` yeniden çekildi). Kesilen satırın nedeni `StatusIndicator`'daki yatay `StackPanel`'di (sonsuz genişlik
-   → `Wrap` çalışmaz); `DockPanel` yapıldı. İndirme düğmesi hâlâ v0.2.0'a gidiyor, sessiz çoğunluk düzeltmesi
-   o exe'de yok: yeni bir tag gerekiyor.
+   → `Wrap` çalışmaz); `DockPanel` yapıldı.
    Paralel NVENC kodlamanın hızını gerçek kursla ölç (2 slot GP104'ün 2 NVENC motoruna göre seçildi).
 
 1. Kullanıcının gerçek kurs testlerinden dönen bulgular (performans, Duraklat/Devam et, uygulama kapat-aç, arşiv
    modu kalitesi).
-2. `TODO(human)`: `UiCulture.FormatAgo`, Son açılanlar kartındaki zaman ifadesi ("bugün", "dün", "3 gün önce"…).
-   Şimdilik tam tarih gösteriyor.
+2. `UiCulture.FormatAgo` kullanıcıya bırakılmış bir `TODO(human)` idi; 1.0 için Claude yazdı. Kullanıcı ifadeyi
+   değiştirmek isteyebilir.
 3. Olası iyileştirmeler: ders başına kalite araması (ekran kaydı + kamera karışık kurslar); VMAF hedefi ayarı; aramayı
-   kuyruğa taşımak (çok kurs art arda eklenirse); arama sürerken Video bölümü hâlâ kayıpsız planı gösteriyor; ASS/SSA
-   altyazı; HEVC karışık-encoder klasörlerde (kayıpsız mod) `hevc_mp4toannexb`; menüde kuyruk rozeti; çalışan iş
-   varken kapatırken bilgi; çıktı kaynak klasörün içine seçilirse uyarı
+   kuyruğa taşımak (çok kurs art arda eklenirse); ikinci ses parçaları (şimdilik yalnızca ilki, analizde uyarı var);
+   ortadaki yarım MKV'yi saptamak (paket zamanlarına bakmak gerekir).
 
 ## Geliştirme makinesi
+
+2026-12-24 denemesi başka bir donanımda koştu: Ryzen 9 5900X, RTX 3070. Orada H.264 NVENC 149, HEVC NVENC 145, x264 104,
+x265 51 fps (x265 satırındaki "—" düzeldi). Aşağıdakiler ve README'deki sayılar önceki makineden:
 
 i7-6700K, GTX 1080 (Pascal), NVIDIA sürücü 582.78 (R580, Pascal için son seri). 1080p hız ölçümü (ffmpeg 8.1):
 HEVC NVENC ~310 fps, H.264 NVENC ~214 fps, x265 ~19 fps, x264 ~29 fps.

@@ -9,6 +9,9 @@ namespace TutorArchier.Engine.Media;
 /// <summary>Reads container and stream facts with ffprobe; results are cached until the file changes.</summary>
 public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<MediaProber> logger)
 {
+    /// <summary>Subtitle codecs ffmpeg can turn into SRT; the rest (PGS, VobSub) are pictures.</summary>
+    private static readonly HashSet<string> TextSubtitleCodecs = new(StringComparer.Ordinal) { "subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text" };
+
     /// <returns>The media info, or a short reason why the file couldn't be read.</returns>
     public async Task<(MediaInfo? Info, string? Error)> ProbeAsync(string ffprobePath, FileInfo file, CancellationToken cancellationToken = default)
     {
@@ -18,7 +21,7 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
 
         var result = await runner.RunAsync(
             ffprobePath,
-            ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file.FullName],
+            ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-show_data_hash", "md5", file.FullName],
             cancellationToken: cancellationToken);
 
         var info = result.Success ? Parse(result.StdOut, file.Length) : null;
@@ -47,7 +50,9 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
 
             VideoStreamInfo? video = null;
             AudioStreamInfo? audio = null;
+            var audioStreams = 0;
             var subtitles = 0;
+            var textSubtitles = new List<(EmbeddedSubtitle Subtitle, bool Forced)>();
             var longestStream = 0d;
 
             var streams = root.TryGetProperty("streams", out var list) ? list.EnumerateArray().ToList() : [];
@@ -58,7 +63,7 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
                 switch (Text(stream, "codec_type"))
                 {
                     // Cover art shows up as a one-frame "video" stream; it isn't the lecture.
-                    case "video" when video is null && !IsAttachedPicture(stream):
+                    case "video" when video is null && !HasDisposition(stream, "attached_pic"):
                         video = new VideoStreamInfo(
                             index,
                             Text(stream, "codec_name") ?? "?",
@@ -66,18 +71,26 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
                             (int)Number(stream, "height"),
                             Text(stream, "pix_fmt") ?? "?",
                             Rate(Text(stream, "avg_frame_rate")) is > 0 and var avg ? avg : Rate(Text(stream, "r_frame_rate")),
-                            Text(stream, "time_base") ?? "?");
+                            Text(stream, "time_base") ?? "?",
+                            Text(stream, "extradata_hash"));
                         break;
-                    case "audio" when audio is null:
-                        audio = new AudioStreamInfo(
+                    case "audio":
+                        audioStreams++;
+                        audio ??= new AudioStreamInfo(
                             index,
                             Text(stream, "codec_name") ?? "?",
                             (int)Number(stream, "sample_rate"),
                             (int)Number(stream, "channels"),
-                            Text(stream, "time_base") ?? "?");
+                            Text(stream, "time_base") ?? "?",
+                            Text(stream, "profile"));
                         break;
                     case "subtitle":
                         subtitles++;
+                        if (TextSubtitleCodecs.Contains(Text(stream, "codec_name") ?? ""))
+                        {
+                            var language = stream.TryGetProperty("tags", out var tags) ? SubtitleLanguage.FromTag(Text(tags, "language")) : "";
+                            textSubtitles.Add((new EmbeddedSubtitle(index, language), HasDisposition(stream, "forced")));
+                        }
                         break;
                 }
             }
@@ -89,7 +102,10 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
                 Text(format, "format_name") ?? "?",
                 video,
                 audio,
-                subtitles);
+                subtitles,
+                audioStreams,
+                // Forced tracks only cover foreign-language lines; the full one of the same language comes first.
+                textSubtitles.OrderBy(s => s.Forced).Select(s => s.Subtitle).ToList());
         }
         catch (JsonException)
         {
@@ -97,8 +113,41 @@ public sealed class MediaProber(FfmpegRunner runner, IProbeCache cache, ILogger<
         }
     }
 
-    private static bool IsAttachedPicture(JsonElement stream) =>
-        stream.TryGetProperty("disposition", out var disposition) && Number(disposition, "attached_pic") == 1;
+    /// <summary>
+    /// The longest picture or sound stream. The container's own duration also counts subtitles and MP4's chapter
+    /// track, which reach the planned end even when the video stops early.
+    /// </summary>
+    internal static TimeSpan? ParseLength(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("streams", out var streams))
+                return null;
+            var seconds = streams.EnumerateArray()
+                .Where(s => Text(s, "codec_type") is "video" or "audio")
+                .Select(s => Number(s, "duration") is > 0 and var d ? d : TagSeconds(s))
+                .DefaultIfEmpty(0)
+                .Max();
+            return seconds > 0 ? TimeSpan.FromSeconds(seconds) : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        // Matroska has no per-stream duration field; ffmpeg writes a tag instead: "00:01:02.345000000".
+        static double TagSeconds(JsonElement stream) =>
+            stream.TryGetProperty("tags", out var tags) && Text(tags, "DURATION")?.Split(':') is [var h, var m, var s]
+            && double.TryParse(h, NumberStyles.None, CultureInfo.InvariantCulture, out var hours)
+            && double.TryParse(m, NumberStyles.None, CultureInfo.InvariantCulture, out var minutes)
+            && double.TryParse(s, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var rest)
+                ? hours * 3600 + minutes * 60 + rest
+                : 0;
+    }
+
+    private static bool HasDisposition(JsonElement stream, string name) =>
+        stream.TryGetProperty("disposition", out var disposition) && Number(disposition, name) == 1;
 
     private static string? Text(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;

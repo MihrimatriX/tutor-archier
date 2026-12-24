@@ -86,11 +86,17 @@ public sealed partial class MainWindowViewModel(
         };
     }
 
+    /// <summary>A job is running right now; closing the window would interrupt it.</summary>
+    public bool IsJobRunning { get; private set; }
+
     private void RefreshJobs()
     {
         var jobs = scheduler.Jobs;
         ActiveJobs = jobs.Count(j => j.Status is JobStatus.Running or JobStatus.Queued);
-        TaskbarState = jobs.Any(j => j.Status == JobStatus.Running) ? TaskbarItemProgressState.Normal
+        IsJobRunning = jobs.Any(j => j.Status == JobStatus.Running);
+        // An archive encode runs for hours; without this Windows goes to sleep in the middle of it.
+        SleepBlocker.Set(IsJobRunning);
+        TaskbarState = IsJobRunning ? TaskbarItemProgressState.Normal
             : jobs.Any(j => j.Status == JobStatus.Paused) ? TaskbarItemProgressState.Paused
             : TaskbarItemProgressState.None;
     }

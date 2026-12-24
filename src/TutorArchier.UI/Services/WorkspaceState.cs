@@ -17,6 +17,9 @@ public sealed partial class WorkspaceState(FolderAnalyzer analyzer, HardwareServ
 
     private CancellationTokenSource? _analysis;
 
+    /// <summary>The folder changed while the previous one was still being scanned.</summary>
+    private bool _rescan;
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasFolder), nameof(CourseName))]
     public partial string? SelectedFolder { get; set; }
@@ -64,6 +67,7 @@ public sealed partial class WorkspaceState(FolderAnalyzer analyzer, HardwareServ
 
     partial void OnSelectedFolderChanged(string? value)
     {
+        _rescan = IsAnalyzing;
         _analysis?.Cancel();
         Analysis = null;
         AnalysisError = null;
@@ -119,6 +123,13 @@ public sealed partial class WorkspaceState(FolderAnalyzer analyzer, HardwareServ
         {
             _analysis = null;
             IsAnalyzing = false;
+        }
+
+        // The request for the new folder came while this scan was winding down and was turned away.
+        if (_rescan)
+        {
+            _rescan = false;
+            await AnalyzeAsync();
         }
     }
 

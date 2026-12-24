@@ -103,7 +103,8 @@ public sealed partial class AnalysisViewModel : ObservableObject
         var videos = analysis.Videos;
         var total = analysis.TotalDuration;
         VideoCount = videos.Count.ToString(UiCulture.Current);
-        SubtitleCount = $"{videos.Sum(v => v.File.Subtitles.Count)} altyazı dosyası";
+        var embedded = videos.Sum(v => v.Info?.TextSubtitles?.Count ?? 0);
+        SubtitleCount = $"{videos.Sum(v => v.File.Subtitles.Count)} altyazı dosyası{(embedded > 0 ? $", {embedded} gömülü" : "")}";
         TotalDuration = UiCulture.FormatDuration(total);
         TotalSize = UiCulture.FormatSize(analysis.TotalSizeBytes);
         EnCoverage = $"{analysis.CountWithSubtitle("en")} / {videos.Count}";
@@ -132,8 +133,8 @@ public sealed partial class AnalysisViewModel : ObservableObject
                 info?.Video is { } v ? $"{v.Width}×{v.Height}" : "—",
                 info?.Video is { } c ? UiCulture.FormatCodec(c.Codec) : "—",
                 UiCulture.FormatSize(video.SizeBytes),
-                video.File.Subtitles.Any(s => s.Language == "en"),
-                video.File.Subtitles.Any(s => s.Language == "tr"),
+                video.HasSubtitle("en"),
+                video.HasSubtitle("tr"),
                 problemPaths.Contains(video.File.RelativePath)));
         }
     }

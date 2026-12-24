@@ -1,7 +1,9 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TutorArchier.Core;
 using TutorArchier.Core.Jobs;
 using TutorArchier.Engine.Hardware;
+using TutorArchier.Engine.Media;
 
 namespace TutorArchier.Engine.Merge;
 
@@ -43,6 +45,29 @@ public sealed class JobScheduler : IDisposable
 
     public IReadOnlyList<JobRecord> Jobs => _store.List();
 
+    /// <summary>
+    /// Files that unfinished jobs are going to write. They aren't on disk yet, so without this the same course queued
+    /// twice (say lossless and archive) would get one name and one work folder for both.
+    /// </summary>
+    public IReadOnlySet<string> ReservedPaths()
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var job in _store.List().Where(j => j.Status is not (JobStatus.Completed or JobStatus.Cancelled)))
+        {
+            paths.Add(job.OutputPath);
+            try
+            {
+                if (MergePlan.FromJson(job.PlanJson).Resources is { } resources)
+                    paths.Add(resources.ArchivePath);
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(ex, "Plan of job {Id} can't be read", job.Id);
+            }
+        }
+        return paths;
+    }
+
     /// <summary>Starts the worker. Jobs cut off by the last shutdown are queued again and resume first.</summary>
     public void Start()
     {
@@ -83,7 +108,7 @@ public sealed class JobScheduler : IDisposable
         if (Find(id) is not { } job || job.Status == JobStatus.Running)
             return;
         if (job.Status != JobStatus.Completed)
-            AppPaths.TryDeleteDirectory(MergePlan.FromJson(job.PlanJson).WorkDirectory);
+            DeleteWorkFiles(job);
         _store.Delete(id);
         OnChanged();
     }
@@ -98,37 +123,44 @@ public sealed class JobScheduler : IDisposable
                 running.Cancellation.Cancel();
                 return;
             }
-        }
 
-        if (Find(id) is { Status: JobStatus.Queued or JobStatus.Paused or JobStatus.Failed } job)
-        {
+            // Still inside the lock, so the worker can't pick the job up between the check and the update.
+            if (Find(id) is not { Status: JobStatus.Queued or JobStatus.Paused or JobStatus.Failed } job)
+                return;
             if (stopAs == JobStatus.Cancelled)
-                AppPaths.TryDeleteDirectory(MergePlan.FromJson(job.PlanJson).WorkDirectory);
+                DeleteWorkFiles(job);
             _store.Update(job with { Status = stopAs });
-            OnChanged();
         }
+        OnChanged();
     }
+
+    /// <summary>An unfinished job's output path is still the planned one, so this is the plan's work folder.</summary>
+    private static void DeleteWorkFiles(JobRecord job) => AppPaths.TryDeleteDirectory(job.OutputPath + FolderScanner.WorkDirectorySuffix);
 
     private async Task RunLoopAsync()
     {
         while (!_shutdown.IsCancellationRequested)
         {
-            var ffmpeg = _hardware.Ffmpeg;
-            var next = ffmpeg is null ? null : _store.List().FirstOrDefault(j => j.Status == JobStatus.Queued);
-            if (next is null)
+            try
             {
-                try
-                {
+                var ffmpeg = _hardware.Ffmpeg;
+                var next = ffmpeg is null ? null : _store.List().FirstOrDefault(j => j.Status == JobStatus.Queued);
+                if (next is null)
                     await _wake.WaitAsync(_shutdown.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                continue;
+                else
+                    await RunJobAsync(next, ffmpeg!);
             }
-
-            await RunJobAsync(next, ffmpeg!);
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                // RunJobAsync handles a job's own errors; this is the queue's database being locked or its disk full.
+                // Without the catch the worker would die quietly and the queue would stand still until a restart.
+                _logger.LogError(ex, "Queue worker failed; trying again");
+                await Task.Delay(TimeSpan.FromSeconds(5), _shutdown.Token);
+            }
         }
     }
 
@@ -136,16 +168,20 @@ public sealed class JobScheduler : IDisposable
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
         lock (_lock)
+        {
+            // Paused or cancelled since the list was read.
+            if (Find(job.Id) is not { Status: JobStatus.Queued })
+                return;
+            job = job with { Status = JobStatus.Running, Error = null };
+            _store.Update(job);
             _running = (job.Id, cancellation, JobStatus.Paused);
-
-        job = job with { Status = JobStatus.Running, Error = null };
-        _store.Update(job);
+        }
         OnChanged();
 
         try
         {
             var plan = MergePlan.FromJson(job.PlanJson);
-            await _runner.RunAsync(
+            var result = await _runner.RunAsync(
                 ffmpeg,
                 plan,
                 progress =>
@@ -159,7 +195,12 @@ public sealed class JobScheduler : IDisposable
                     _store.Update(job);
                 },
                 cancellation.Token);
-            job = job with { Status = JobStatus.Completed };
+            job = job with
+            {
+                Status = JobStatus.Completed,
+                OutputPath = result.OutputPath,
+                Error = result.Warnings.Count == 0 ? null : string.Join('\n', result.Warnings),
+            };
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
         {
@@ -172,7 +213,7 @@ public sealed class JobScheduler : IDisposable
             lock (_lock)
                 stopAs = _running?.StopAs ?? JobStatus.Paused;
             if (stopAs == JobStatus.Cancelled)
-                AppPaths.TryDeleteDirectory(MergePlan.FromJson(job.PlanJson).WorkDirectory);
+                DeleteWorkFiles(job);
             job = job with { Status = stopAs };
         }
         catch (Exception ex)

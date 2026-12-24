@@ -8,6 +8,10 @@ public sealed record AnalyzedVideo(ScannedVideo File, long SizeBytes, MediaInfo?
 {
     /// <summary>Has a readable video stream and a duration, so it can be part of a merge.</summary>
     public bool IsUsable => Info is { Video: not null } info && info.Duration > TimeSpan.Zero;
+
+    /// <summary>In a subtitle file next to it or as a text track inside it.</summary>
+    public bool HasSubtitle(string language) =>
+        File.Subtitles.Any(s => s.Language == language) || Info?.TextSubtitles?.Any(s => s.Language == language) == true;
 }
 
 public sealed record AnalysisProblem(string Path, string Message, bool IsError);
@@ -23,15 +27,14 @@ public sealed record FolderAnalysis(
 
     public long TotalSizeBytes => Videos.Sum(v => v.SizeBytes);
 
-    /// <summary>Videos with at least one subtitle file in <paramref name="language"/>.</summary>
-    public int CountWithSubtitle(string language) =>
-        Videos.Count(v => v.File.Subtitles.Any(s => s.Language == language));
+    /// <summary>Videos with a subtitle file or embedded text subtitle in <paramref name="language"/>.</summary>
+    public int CountWithSubtitle(string language) => Videos.Count(v => v.HasSubtitle(language));
 
     public IReadOnlyList<AnalysisProblem> Problems =>
     [
         .. Videos.SelectMany(Describe),
         .. OrphanSubtitles.Select(path => new AnalysisProblem(Relative(path), "Eşleşen video yok; dosya adı bir videonun adıyla başlamalı", IsError: false)),
-        .. UnsupportedSubtitles.Select(path => new AnalysisProblem(Relative(path), "Bu altyazı biçimi birleştirilmiyor (yalnızca SRT ve VTT)", IsError: false)),
+        .. UnsupportedSubtitles.Select(path => new AnalysisProblem(Relative(path), "Görüntü tabanlı altyazı birleştirilmiyor (SRT, VTT ve ASS birleştirilir)", IsError: false)),
     ];
 
     private IEnumerable<AnalysisProblem> Describe(AnalyzedVideo video)
@@ -43,8 +46,16 @@ public sealed record FolderAnalysis(
             yield return new AnalysisProblem(path, "Video akışı yok", IsError: true);
         else if (video.Info.Duration <= TimeSpan.Zero)
             yield return new AnalysisProblem(path, "Süresi okunamadı", IsError: true);
-        else if (video.Info.Audio is null)
-            yield return new AnalysisProblem(path, "Ses yok; birleştirirken sessiz ses eklenir", IsError: false);
+        else
+        {
+            // These lectures merge fine, but not everything in them comes along.
+            if (video.Info.Audio is null)
+                yield return new AnalysisProblem(path, "Ses yok; birleştirirken sessiz ses eklenir", IsError: false);
+            if (video.Info.AudioStreamCount > 1)
+                yield return new AnalysisProblem(path, $"{video.Info.AudioStreamCount} ses parçası var; birleştirmeye yalnızca ilki alınır", IsError: false);
+            if (video.Info.EmbeddedSubtitleCount > (video.Info.TextSubtitles?.Count ?? 0))
+                yield return new AnalysisProblem(path, "İçindeki görüntü tabanlı altyazı birleştirmeye alınmaz", IsError: false);
+        }
     }
 
     private string Relative(string path) => System.IO.Path.GetRelativePath(Folder, path);

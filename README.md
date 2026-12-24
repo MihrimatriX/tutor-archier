@@ -30,7 +30,10 @@ Python Kursu\                         Python Kursu (MKV)\
   ses, en son da görüntü kodlanır. Sesi olmayan derslere sessiz ses eklenir.
 - **Bölümler:** Her ders, dosya adıyla bir chapter olur. Oynatıcıda derslerin arasında atlayabilirsiniz.
 - **Altyazılar:** Aynı dildeki altyazılar tek bir track'te toplanır ve her dersin başlangıç anına kaydırılır.
-  Altyazısı olmayan dersler o track'te boş geçer.
+  Altyazısı olmayan dersler o track'te boş geçer. Videonun içine gömülü metin altyazılar da kullanılır.
+- **Sonuç denetimi:** Birleşen videonun süresi derslerin toplamıyla karşılaştırılır. Bozuk ya da eksik bir ders
+  yüzünden yarıda kalan video "tamamlandı" sayılmaz, hangi derste durduğu yazılır. Daha küçük eksikler kuyrukta
+  "Uyarıyla tamamlandı" olarak görünür; orijinalleri silmeden önce o yerlere bakın.
 - **Her alt klasör ayrı video:** Kurs bölüm klasörlerine ayrılmışsa her klasör kendi videosu olur. Anahtar
   kapatılınca bütün kurs, alt klasörler dahil, tek bir bölümlü video olur (bölüm adı "01 Giriş › Ders 1").
 - **MKV ya da MP4:** Varsayılan MKV. "MP4 olarak kaydet" ile telefon, TV ve tarayıcıların açtığı bölümlü bir MP4
@@ -44,6 +47,7 @@ Python Kursu\                         Python Kursu (MKV)\
 - **Kuyruk:** İşler sırayla çalışır; bir işin içindeki adımlar paralel yürür (ekran kartıyla iki ders aynı anda
   kodlanır, yeniden paketleme ve zip yanında ilerler). Duraklatılan ya da uygulama kapanınca yarıda kalan iş, kaldığı
   dersten devam eder. İlerleme görev çubuğunda görünür, pencere arka plandayken iş bitince Windows bildirimi gelir.
+  İş sürerken bilgisayar uykuya geçmez; uygulamayı kapatmak ya da işi iptal etmek isterseniz önce sorulur.
 - **Donanım hızlandırma:** NVIDIA (NVENC) ve AMD (AMF) ekran kartlarını kendisi test eder, çalışmayan bir şey varsa
   işlemciye (x264/x265) düşer.
 
@@ -68,7 +72,8 @@ Bu exe [FFmpeg](https://ffmpeg.org) içerir (gyan.dev "essentials" derlemesi, GP
 ## Kullanım
 
 1. **Klasör seçin.** Ana sayfadan, Analiz ya da Birleştir ekranından kurs klasörünü seçin. Klasörü exe'nin üzerine
-   sürükleyebilir ya da komut satırından `TutorArchier.exe "D:\Kurslar\Python Kursu"` ile açabilirsiniz.
+   sürükleyebilir ya da komut satırından `TutorArchier.exe "D:\Kurslar\Python Kursu"` ile açabilirsiniz. Uygulama
+   zaten açıksa klasör açık olan pencereye geçer.
 2. **Analize bakın.** Analiz ekranı sorunlu dosyaları ve eşleşmeyen altyazıları listeler. Okunamayan dosyalar
    birleştirmeye alınmaz, Birleştir ekranında hangilerinin atlandığı yazar.
 3. **Seçenekleri ayarlayın.** Birleştir ekranında her alt klasörün ayrı video olup olmayacağını, arşiv modunu ve
@@ -78,6 +83,7 @@ Bu exe [FFmpeg](https://ffmpeg.org) içerir (gyan.dev "essentials" derlemesi, GP
 
 Varsayılan kayıt yeri kurs klasörünün yanıdır: tek video için `Python Kursu.mkv`, alt klasör modunda
 `Python Kursu (MKV)\` klasörü. Bu ad doluysa `Python Kursu (2).mkv` ya da `Python Kursu (MKV 2)\` seçilir.
+Var olan bir dosyanın üzerine hiçbir zaman yazılmaz; sizin seçtiğiniz ad doluysa ona da numara eklenir.
 Ek dosyaların zip'i videoların yanındaki `resource\Python Kursu.zip` dosyasıdır.
 
 Dersler Windows Gezgini'ndeki sırayla dizilir (`2 Ders` → `10 Ders`), yani numaralandırma için başa sıfır eklemeniz
@@ -93,15 +99,19 @@ Altyazı, adı videonun adıyla başlıyorsa o videoya bağlanır. Dil dosya ad�
 | `01 Kurulum.tr.vtt`, `01 Kurulum [Turkish].srt` | Türkçe |
 | `01 Kurulum.srt` | Belirtilmemiş |
 
-- SRT ve VTT okunur; çıktıda SRT olarak yer alır.
-- UTF-8 olmayan dosyalar Windows-1254 (Türkçe) kabul edilip UTF-8'e çevrilir.
-- ASS/SSA ve görüntü tabanlı altyazılar (SUB/IDX/SUP) analizde listelenir ama birleştirilmez.
+- SRT, VTT ve ASS/SSA okunur; MKV'de SRT, MP4'te mov_text olarak yer alır. ASS'in yazı tipi, renk ve konum bilgisi
+  kaybolur, metni ve zamanlaması kalır.
+- Aynı derste aynı dilde birden fazla dosya varsa SRT, sonra VTT, sonra ASS tercih edilir. Diğerleri ek dosyaların
+  zip'ine girer.
+- Videonun içindeki metin altyazılar, o dilde ayrı bir dosya yoksa kullanılır.
+- UTF-8 ve UTF-16 tanınır; ikisi de olmayan dosyalar Windows-1254 (Türkçe) kabul edilir.
+- Görüntü tabanlı altyazılar (SUB/IDX/SUP ve videonun içindekiler) analizde listelenir ama birleştirilmez.
 
 ### Arşiv modu
 
 "Sıkıştırarak arşivle" açıldığında TutorArchier kursun farklı yerlerinden dört kısa kesit alır ve bunları farklı
-kalite ayarlarıyla kodlayıp VMAF skorunu ölçer. Hedef, VMAF 95'in altına düşmeyen en küçük dosya. Yani
-Kurs skoru kesitlerin ortalamasıdır, ama en kötü kesitin 2 puandan fazla altında olamaz. Böylece ekran kaydıyla
+kalite ayarlarıyla kodlayıp VMAF skorunu ölçer. Hedef, VMAF 95'in altına düşmeyen en küçük dosya. Kurs skoru
+kesitlerin ortalamasıdır, ama en kötü kesitin skorundan en çok 2 puan yüksek olabilir. Böylece ekran kaydıyla
 kamera görüntüsü karışık bir kursta, kolay sıkışan slaytlar zor sıkışan kamera kesitini gizleyemez. Arama kurs
 başına bir kez yapılır.
 
@@ -130,15 +140,15 @@ dotnet test tests/TutorArchier.Tests    # ffmpeg PATH'te yoksa entegrasyon testl
 ./publish.ps1                           # testler + artifacts/TutorArchier-<sürüm>-win-x64.exe (ffmpeg gömülü)
 ```
 
-Yerel Debug build'lerde ffmpeg gömülü değildir; uygulama onu bugünkü gibi indirip kurar. `publish.ps1` sabitlenen
+Yerel Debug build'lerde ffmpeg gömülü değildir; uygulama onu internetten indirip kurar. `publish.ps1` sabitlenen
 ffmpeg zip'ini `artifacts/`'a indirir, `FfmpegInstaller.cs`'teki SHA-256 ile doğrular ve exe'nin içine koyar.
 
 **Sürüm çıkarmak:** `v` ile başlayan bir tag gönderin. GitHub Actions testleri çalıştırır, exe'yi üretir ve
 release'i açar (sürüm numarası tag'den gelir):
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 Actions sekmesindeki "Run workflow" aynı exe'yi release açmadan indirilebilir dosya olarak üretir.
@@ -167,5 +177,6 @@ Tasarım kararları, bilinen tuzaklar (concat demuxer, time base, HEVC parametre
 ## Bilinen sınırlamalar
 
 - Sadece Windows.
-- ASS/SSA altyazılar birleştirilmez.
+- Birden fazla ses parçası olan derslerden yalnızca ilk ses parçası alınır; analiz hangi dersler olduğunu yazar.
+- Görüntü tabanlı altyazılar birleştirilmez.
 - Arşiv modunda kalite kurs başına tek ayarla seçilir; ders başına ayrı arama yok.

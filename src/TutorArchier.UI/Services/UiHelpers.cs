@@ -13,11 +13,23 @@ public static class UiCulture
     public static string FormatDateTime(DateTimeOffset value) =>
         value.ToLocalTime().ToString("d MMMM yyyy, HH:mm", Current);
 
-    /// <summary>When something last happened, for the recent courses on Home.</summary>
+    /// <summary>When something last happened, for the recent courses on Home: "5 dk önce", "dün, 14:30", "3 gün önce".</summary>
     public static string FormatAgo(DateTimeOffset value)
     {
-        // TODO(human): turn the time since `value` into a short Turkish phrase for the recent-course cards.
-        return FormatDateTime(value);
+        var (then, now) = (value.ToLocalTime(), DateTimeOffset.Now);
+        var elapsed = now - then;
+        // Calendar days, not 24-hour spans: last night is "dün" this morning.
+        var days = (now.Date - then.Date).Days;
+        return days switch
+        {
+            0 when elapsed < TimeSpan.FromMinutes(1) => "az önce",
+            0 when elapsed < TimeSpan.FromHours(1) => $"{(int)elapsed.TotalMinutes} dk önce",
+            0 => $"bugün, {then.ToString("HH:mm", Current)}",
+            1 => $"dün, {then.ToString("HH:mm", Current)}",
+            > 1 and < 7 => $"{days} gün önce",
+            >= 7 and < 30 => $"{days / 7} hafta önce",
+            _ => then.ToString("d MMMM yyyy", Current),
+        };
     }
 
     /// <summary>"14 sa 32 dk", "7 dk 5 sn", "42 sn".</summary>
@@ -31,7 +43,8 @@ public static class UiCulture
 
     public static string FormatSize(long bytes) => bytes >= 1L << 30
         ? string.Create(Current, $"{bytes / (double)(1L << 30):0.0} GB")
-        : string.Create(Current, $"{bytes / (double)(1L << 20):0} MB");
+        : bytes >= 1L << 20 ? string.Create(Current, $"{bytes / (double)(1L << 20):0} MB")
+        : string.Create(Current, $"{Math.Ceiling(bytes / 1024.0):0} KB");
 
     public static string FormatCodec(string codec) => codec switch
     {
@@ -71,6 +84,19 @@ public static class UiDispatcher
             action();
         else
             dispatcher.BeginInvoke(action);
+    }
+}
+
+public static class Confirm
+{
+    /// <summary>Yes/no before something that can't be undone; Enter picks "no".</summary>
+    public static bool Ask(string question)
+    {
+        const string title = "TutorArchier";
+        var result = Application.Current?.MainWindow is { } owner
+            ? MessageBox.Show(owner, question, title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No)
+            : MessageBox.Show(question, title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        return result == MessageBoxResult.Yes;
     }
 }
 

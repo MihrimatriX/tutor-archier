@@ -110,8 +110,15 @@ public sealed partial class MergeViewModel : ObservableObject
     [ObservableProperty]
     public partial string? SkippedText { get; set; }
 
+    /// <summary>Parts of the merged lectures that don't come along: extra audio tracks, picture subtitles.</summary>
+    [ObservableProperty]
+    public partial string? DroppedText { get; set; }
+
     [ObservableProperty]
     public partial string? SpaceWarning { get; set; }
+
+    [ObservableProperty]
+    public partial string? LocationWarning { get; set; }
 
     [ObservableProperty]
     public partial string? SubtitleNote { get; set; }
@@ -202,6 +209,8 @@ public sealed partial class MergeViewModel : ObservableObject
             Filter = IsMp4 ? "MP4 video (*.mp4)|*.mp4" : "Matroska video (*.mkv)|*.mkv",
             DefaultExt = IsMp4 ? ".mp4" : ".mkv",
             AddExtension = true,
+            // Nothing is ever replaced: a taken name gets a number, and the page shows the result.
+            OverwritePrompt = false,
             InitialDirectory = Path.GetDirectoryName(current),
             FileName = Path.GetFileName(current),
         };
@@ -293,7 +302,7 @@ public sealed partial class MergeViewModel : ObservableObject
     {
         foreach (var plan in Plans)
             _scheduler.Enqueue(plan);
-        // The queued output names are taken now; suggest fresh ones if the same folder is merged again.
+        // The queued output names are reserved now; suggest fresh ones if the same folder is merged again.
         _output = null;
         Rebuild();
         _navigation.Navigate(typeof(QueuePage));
@@ -336,15 +345,21 @@ public sealed partial class MergeViewModel : ObservableObject
         var quality = IsArchive ? _archive?.Quality : null;
         try
         {
+            var reserved = _scheduler.ReservedPaths();
             var plans = IsSplit
-                ? MergePlanner.CreatePerSubfolder(analysis, _output ??= MergePlanner.DefaultOutputFolder(analysis.Folder, IsMp4), _hardware.Report, quality, IsMp4)
-                : [MergePlanner.Create(analysis, _output ??= MergePlanner.DefaultOutputPath(analysis.Folder, IsMp4), _hardware.Report, quality)];
+                ? MergePlanner.CreatePerSubfolder(
+                    analysis, _output ?? MergePlanner.DefaultOutputFolder(analysis.Folder, IsMp4, reserved), _hardware.Report, quality, IsMp4, reserved)
+                : [MergePlanner.Create(
+                    analysis,
+                    _output is null ? MergePlanner.DefaultOutputPath(analysis.Folder, IsMp4, reserved) : MergePlanner.FreePath(_output, reserved),
+                    _hardware.Report,
+                    quality)];
             // One zip per course, carried by its first video's job.
-            if (IsBundling && MergePlanner.Bundle(analysis, Path.GetDirectoryName(plans[0].OutputPath)!) is { } bundle)
+            if (IsBundling && MergePlanner.Bundle(analysis, Path.GetDirectoryName(plans[0].OutputPath)!, reserved) is { } bundle)
                 plans = [plans[0] with { Resources = bundle }, .. plans.Skip(1)];
             Plans = plans;
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             PlanError = ex.Message;
             return;
@@ -362,21 +377,23 @@ public sealed partial class MergeViewModel : ObservableObject
         var duration = plans.Aggregate(TimeSpan.Zero, (sum, p) => sum + p.TotalDuration);
         var sourceBytes = analysis.Videos.Where(v => v.IsUsable).Sum(v => v.SizeBytes);
         var archiveQuality = plans[0].ArchiveQuality;
+        // The plans stay lossless ones until the quality is known; the page already describes what's coming.
+        var measuring = IsArchive && archiveQuality is null;
 
         OutputName = IsSplit ? $"{plans.Count} ayrı video" : Path.GetFileName(plans[0].OutputPath);
-        OutputFolder = IsSplit ? _output ?? "" : Path.GetDirectoryName(plans[0].OutputPath) ?? "";
+        OutputFolder = Path.GetDirectoryName(plans[0].OutputPath) ?? "";
         Summary = (IsSplit ? $"{plans.Count} video · {segments.Count} ders" : $"{segments.Count} bölüm")
             + $" · {UiCulture.FormatDuration(duration)} · yaklaşık {UiCulture.FormatSize(sourceBytes)}";
 
         // Each video is planned on its own, so per-subfolder videos can each keep a different majority format.
-        TargetText = string.Join("\n", plans.Select(p => FormatTarget(p.Target)).Distinct());
-        TargetNote = (archiveQuality is null
+        TargetText = string.Join("\n", plans.Select(p => FormatTarget(measuring ? p.Target with { VideoCodec = "hevc", PixelFormat = "yuv420p10le" } : p.Target)).Distinct());
+        TargetNote = (!IsArchive
                 ? "Videoların çoğunun (süreye göre) formatı; bu formattaki dosyalara dokunulmaz."
                 : "Çözünürlük ve ses, videoların çoğundan (süreye göre); görüntü her derste yeniden kodlanır.")
             + (IsSplit ? " Her video için ayrı belirlenir." : "");
 
         var copied = segments.Count(s => s.Action == SegmentAction.Copy);
-        CopyText = copied == 0 ? null : $"{copied} / {segments.Count} ders olduğu gibi kopyalanacak (kalite kaybı yok)";
+        CopyText = copied == 0 || measuring ? null : $"{copied} / {segments.Count} ders olduğu gibi kopyalanacak (kalite kaybı yok)";
 
         var encoded = segments.Count(s => s.Action == SegmentAction.EncodeVideo);
         var rewrapped = prepared.Count - encoded;
@@ -388,8 +405,8 @@ public sealed partial class MergeViewModel : ObservableObject
         var encodeText = archiveQuality is { } quality && encoder is not null
             ? $"{encoded} ders HEVC 10-bit'e sıkıştırılacak ({encoder.DisplayName}, {EncoderPresets.QualityLabel(encoder)} {quality})"
             : $"{encoded} ders şeffaf kalitede yeniden kodlanacak ({encoder?.DisplayName})";
-        PrepareText = prepared.Count == 0
-            ? null
+        PrepareText = measuring ? $"{segments.Count} ders HEVC 10-bit'e sıkıştırılacak; ayar ve süre, kalite ölçümü bitince belli olur"
+            : prepared.Count == 0 ? null
             : string.Join(" · ", new[]
             {
                 encoded > 0 ? encodeText : null,
@@ -414,7 +431,7 @@ public sealed partial class MergeViewModel : ObservableObject
         }
 
         FooterTitle = IsSplit ? $"{plans.Count} video oluşturulacak" : $"{OutputName} oluşturulacak";
-        FooterDetail = IsArchive && archiveQuality is null
+        FooterDetail = measuring
             ? "Kalite ölçümü bitince kuyruğa eklenebilir."
             : string.Join(" · ", new[]
             {
@@ -430,8 +447,13 @@ public sealed partial class MergeViewModel : ObservableObject
         var skipped = analysis.Videos.Where(v => !v.IsUsable).Select(v => v.File.RelativePath).ToList();
         SkippedText = skipped.Count == 0 ? null : $"{skipped.Count} dosya okunamadığı için dışarıda kalacak: {string.Join(", ", skipped.Take(3))}{(skipped.Count > 3 ? "…" : "")}";
         SpaceWarning = CheckFreeSpace(plans[0].OutputPath, prepared, sourceBytes, analysis, archiveBytes, plans[0].Resources?.Bytes ?? 0);
+        DroppedText = DescribeDropped(analysis);
+        LocationWarning = IsInside(analysis.Folder, plans[0].OutputPath)
+            ? "Kayıt yeri kurs klasörünün içinde. Klasör yeniden analiz edilirse birleşik video da ders sayılır; başka bir yer seçmen daha iyi."
+            : null;
 
         // Same order as the tracks inside each video: English, Turkish, others, unlabelled.
+        var embedded = plans.SelectMany(p => p.Extractions ?? []).Select(e => e.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         foreach (var language in plans.SelectMany(p => p.SubtitleTracks).GroupBy(t => t.Language)
                      .OrderBy(g => g.Key switch { "en" => 0, "tr" => 1, "" => 3, _ => 2 }))
         {
@@ -443,12 +465,13 @@ public sealed partial class MergeViewModel : ObservableObject
         }
         SubtitleNote = Tracks.Count == 0
             ? "Bu klasörde birleştirilecek altyazı yok."
-            : "Altyazısı olmayan derslerde o dilin track'i boş geçer; diğer derslerin altyazıları kaymaz.";
+            : "Altyazısı olmayan derslerde o dilin track'i boş geçer; diğer derslerin altyazıları kaymaz."
+                + (embedded > 0 ? $" {embedded} derste videonun içindeki altyazı kullanılacak." : "");
 
         if (IsSplit)
         {
             for (var i = 0; i < plans.Count; i++)
-                Rows.Add(VideoRow(i + 1, plans[i]));
+                Rows.Add(VideoRow(i + 1, plans[i], IsArchive));
             return;
         }
 
@@ -458,10 +481,10 @@ public sealed partial class MergeViewModel : ObservableObject
             var segment = plans[0].Segments[i];
             var (action, kind) = segment.Action switch
             {
+                _ when IsArchive => ("Sıkıştırılır", StatusKind.Info),
                 SegmentAction.Copy => ("Kopyalanır", StatusKind.Success),
                 SegmentAction.Remux => ("Yeniden paketlenir", StatusKind.Info),
                 SegmentAction.EncodeAudio => ("Ses uyarlanır", StatusKind.Info),
-                _ when archiveQuality is not null => ("Sıkıştırılır", StatusKind.Info),
                 _ => ("Yeniden kodlanır", StatusKind.Warning),
             };
             Rows.Add(new ChapterRow(i + 1, segment.SourcePath, segment.Title, UiCulture.FormatClock(start), action, kind));
@@ -470,15 +493,35 @@ public sealed partial class MergeViewModel : ObservableObject
     }
 
     /// <summary>One output of the per-subfolder mode: its file, length and what happens to its lectures.</summary>
-    private static ChapterRow VideoRow(int number, MergePlan plan)
+    private static ChapterRow VideoRow(int number, MergePlan plan, bool archive)
     {
         var lectures = $"{plan.Segments.Count} ders";
         var encoded = plan.Segments.Count(s => s.Action == SegmentAction.EncodeVideo);
-        var (action, kind) = plan.ArchiveQuality is not null ? ($"{lectures} · sıkıştırılır", StatusKind.Info)
+        var (action, kind) = archive ? ($"{lectures} · sıkıştırılır", StatusKind.Info)
             : encoded > 0 ? ($"{lectures} · {encoded} kodlanır", StatusKind.Warning)
             : plan.Prepared.Count > 0 ? ($"{lectures} · uyarlanır", StatusKind.Info)
             : ($"{lectures} · kopyalanır", StatusKind.Success);
         return new ChapterRow(number, plan.Segments[0].SourcePath, Path.GetFileName(plan.OutputPath), UiCulture.FormatClock(plan.TotalDuration), action, kind);
+    }
+
+    /// <summary>What the lectures lose in the merge although they are merged; the Analysis page names each one.</summary>
+    private static string? DescribeDropped(FolderAnalysis analysis)
+    {
+        var usable = analysis.Videos.Where(v => v.IsUsable).Select(v => v.Info!).ToList();
+        var audio = usable.Count(i => i.AudioStreamCount > 1);
+        var pictures = usable.Count(i => i.EmbeddedSubtitleCount > (i.TextSubtitles?.Count ?? 0));
+        var parts = new[]
+        {
+            audio > 0 ? $"{audio} derste birden fazla ses parçası var, yalnızca ilki alınır" : null,
+            pictures > 0 ? $"{pictures} dersin içindeki görüntü tabanlı altyazı alınmaz" : null,
+        }.OfType<string>().ToList();
+        return parts.Count == 0 ? null : string.Join(" · ", parts);
+    }
+
+    private static bool IsInside(string folder, string path)
+    {
+        var relative = Path.GetRelativePath(folder, path);
+        return !Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
     }
 
     private static string FormatTarget(FormatSignature t) =>

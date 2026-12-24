@@ -12,19 +12,24 @@ namespace TutorArchier.Engine.Merge;
 /// The stream parameters that must agree for ffmpeg's concat demuxer to join files without re-encoding.
 /// Time bases are included because the demuxer reads every file's timestamps in the first file's time base.
 /// </summary>
+/// <param name="AudioProfile">
+/// Set only for AAC that isn't plain LC (HE-AAC): the joined file has one AAC header, and a decoder set up for LC plays
+/// HE-AAC wrong and the other way round.
+/// </param>
 public sealed record FormatSignature(
     string VideoCodec, int Width, int Height, string PixelFormat, string VideoTimeBase,
-    string? AudioCodec, int SampleRate, int Channels, string? AudioTimeBase)
+    string? AudioCodec, int SampleRate, int Channels, string? AudioTimeBase, string? AudioProfile = null)
 {
     public static FormatSignature Of(MediaInfo info) => new(
         info.Video!.Codec, info.Video.Width, info.Video.Height, info.Video.PixelFormat, info.Video.TimeBase,
-        info.Audio?.Codec, info.Audio?.SampleRate ?? 0, info.Audio?.Channels ?? 0, info.Audio?.TimeBase);
+        info.Audio?.Codec, info.Audio?.SampleRate ?? 0, info.Audio?.Channels ?? 0, info.Audio?.TimeBase,
+        info.Audio is { Codec: "aac", Profile: { } profile } && profile.Contains("HE", StringComparison.OrdinalIgnoreCase) ? profile : null);
 
     public bool VideoMatches(FormatSignature other) =>
         VideoCodec == other.VideoCodec && Width == other.Width && Height == other.Height && PixelFormat == other.PixelFormat;
 
     public bool AudioMatches(FormatSignature other) =>
-        AudioCodec == other.AudioCodec && SampleRate == other.SampleRate && Channels == other.Channels;
+        AudioCodec == other.AudioCodec && SampleRate == other.SampleRate && Channels == other.Channels && AudioProfile == other.AudioProfile;
 
     public bool TimeBaseMatches(FormatSignature other) =>
         VideoTimeBase == other.VideoTimeBase && AudioTimeBase == other.AudioTimeBase;
@@ -69,9 +74,15 @@ public sealed record SubtitleTrack(string Language, string Title, IReadOnlyList<
 /// <param name="Bytes">Total size at planning time; only used for progress.</param>
 public sealed record ResourceBundle(string ArchivePath, string Root, IReadOnlyList<string> Files, long Bytes);
 
+/// <summary>A text subtitle inside a lecture, written out as SRT so it joins the others of its language.</summary>
+/// <param name="OutputPath">In the work folder; a <see cref="SubtitleTrack"/> refers to it like to any subtitle file.</param>
+public sealed record SubtitleExtraction(string SourcePath, int StreamIndex, string OutputPath);
+
 /// <summary>Everything a merge job runs, decided up front so a resumed job does exactly what was queued.</summary>
 /// <param name="ArchiveQuality">Set in archive mode: the CQ/CRF the VMAF search picked for re-encoding everything.</param>
 /// <param name="Resources">Zipped as a step of its own, alongside the segment preparation.</param>
+/// <param name="Extractions">Embedded subtitles to write out before the join; null when there are none.</param>
+/// <param name="InBandHevc">HEVC parts come from different encoders and carry their parameter sets in the stream.</param>
 public sealed record MergePlan(
     string SourceFolder,
     string OutputPath,
@@ -82,7 +93,9 @@ public sealed record MergePlan(
     IReadOnlyList<SubtitleTrack> SubtitleTracks,
     IReadOnlyList<string> Skipped,
     int? ArchiveQuality = null,
-    ResourceBundle? Resources = null)
+    ResourceBundle? Resources = null,
+    IReadOnlyList<SubtitleExtraction>? Extractions = null,
+    bool InBandHevc = false)
 {
     private static readonly JsonSerializerOptions Json = new() { Converters = { new JsonStringEnumConverter() } };
 
@@ -96,9 +109,9 @@ public sealed record MergePlan(
     [JsonIgnore]
     public IReadOnlyList<MergeSegment> Prepared => Segments.Where(s => s.Action != SegmentAction.Copy).ToList();
 
-    /// <summary>One step per prepared segment, one for the resource zip, plus the final join.</summary>
+    /// <summary>One step per prepared segment, one for the resource zip, one for embedded subtitles, plus the final join.</summary>
     [JsonIgnore]
-    public int StepCount => Prepared.Count + (Resources is null ? 0 : 1) + 1;
+    public int StepCount => Prepared.Count + (Resources is null ? 0 : 1) + (Extractions is null ? 0 : 1) + 1;
 
     public string ToJson() => JsonSerializer.Serialize(this, Json);
 
@@ -132,22 +145,24 @@ public static class MergePlanner
     public static bool IsMp4(string outputPath) => Path.GetExtension(outputPath).Equals(".mp4", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>"…\Course" → "…\Course.mkv" (or .mp4) next to the folder, never overwriting an existing file.</summary>
-    public static string DefaultOutputPath(string folder, bool mp4 = false)
+    /// <param name="reserved">Paths queued jobs will write: not on disk yet, but taken (<see cref="JobScheduler.ReservedPaths"/>).</param>
+    public static string DefaultOutputPath(string folder, bool mp4 = false, IReadOnlySet<string>? reserved = null)
     {
         var (parent, name) = ParentAndName(folder);
-        return UniqueFile(parent, name, mp4 ? ".mp4" : ".mkv");
+        return FreePath(Path.Combine(parent, name + (mp4 ? ".mp4" : ".mkv")), reserved);
     }
 
     /// <summary>
-    /// Everything in the course the MKVs leave out: non-media files, subtitles nothing matched or that can't be
-    /// merged, and unreadable videos with their subtitles. Zipped into "resource\&lt;Course&gt;.zip" under
-    /// <paramref name="outputDirectory"/>; null when there's nothing to keep.
+    /// Everything in the course the MKVs leave out: non-media files, subtitles nothing matched, that can't be merged or
+    /// that duplicate a language, and unreadable videos with their subtitles. Zipped into "resource\&lt;Course&gt;.zip"
+    /// under <paramref name="outputDirectory"/>; null when there's nothing to keep.
     /// </summary>
-    public static ResourceBundle? Bundle(FolderAnalysis analysis, string outputDirectory)
+    public static ResourceBundle? Bundle(FolderAnalysis analysis, string outputDirectory, IReadOnlySet<string>? reserved = null)
     {
         var files = analysis.OtherFiles
             .Concat(analysis.OrphanSubtitles)
             .Concat(analysis.UnsupportedSubtitles)
+            .Concat(analysis.Videos.Where(v => v.IsUsable).SelectMany(v => v.File.Subtitles.GroupBy(s => s.Language).SelectMany(g => g.Skip(1))).Select(s => s.FullPath))
             .Concat(analysis.Videos.Where(v => !v.IsUsable).SelectMany(v => v.File.Subtitles.Select(s => s.FullPath).Prepend(v.File.FullPath)))
             .Order(FolderScanner.ExplorerOrder.Instance)
             .ToList();
@@ -155,27 +170,41 @@ public static class MergePlanner
             return null;
 
         var bytes = files.Sum(f => new FileInfo(f) is { Exists: true } info ? info.Length : 0);
-        var archive = UniqueFile(Path.Combine(outputDirectory, "resource"), ParentAndName(analysis.Folder).Name, ".zip");
+        var archive = FreePath(Path.Combine(outputDirectory, "resource", ParentAndName(analysis.Folder).Name + ".zip"), reserved);
         return new ResourceBundle(archive, analysis.Folder, files, bytes);
     }
 
-    private static string UniqueFile(string directory, string name, string extension)
+    /// <summary>
+    /// <paramref name="path"/>, or "name (2).ext" and so on when it's taken. A work folder left under that name counts
+    /// too: parts found in it are taken for finished steps, so another plan's leftovers would end up in the video.
+    /// </summary>
+    public static string FreePath(string path, IReadOnlySet<string>? reserved = null) =>
+        Numbered(path).First(p => !File.Exists(p) && !Directory.Exists(p + FolderScanner.WorkDirectorySuffix) && reserved?.Contains(p) != true);
+
+    /// <summary>"a.mkv", "a (2).mkv", "a (3).mkv", …</summary>
+    internal static IEnumerable<string> Numbered(string path)
     {
-        var path = Path.Combine(directory, name + extension);
-        for (var i = 2; File.Exists(path); i++)
-            path = Path.Combine(directory, $"{name} ({i}){extension}");
-        return path;
+        yield return path;
+        var stem = Path.Combine(Path.GetDirectoryName(path) ?? "", Path.GetFileNameWithoutExtension(path));
+        for (var i = 2; ; i++)
+            yield return string.Create(CultureInfo.InvariantCulture, $"{stem} ({i}){Path.GetExtension(path)}");
     }
 
-    /// <summary>"…\Course" → "…\Course (MKV)" (or MP4) next to the folder, for one video per subfolder; never an existing folder.</summary>
-    public static string DefaultOutputFolder(string folder, bool mp4 = false)
+    /// <summary>"…\Course" → "…\Course (MKV)" (or MP4) next to the folder, for one video per subfolder; never a folder in use.</summary>
+    public static string DefaultOutputFolder(string folder, bool mp4 = false, IReadOnlySet<string>? reserved = null)
     {
         var (parent, name) = ParentAndName(folder);
         var format = mp4 ? "MP4" : "MKV";
         var path = Path.Combine(parent, $"{name} ({format})");
-        for (var i = 2; Directory.Exists(path); i++)
+        for (var i = 2; IsTaken(path); i++)
             path = Path.Combine(parent, $"{name} ({format} {i})");
         return path;
+
+        // An empty folder is what a cancelled job leaves behind; it can be used again.
+        bool IsTaken(string candidate) =>
+            File.Exists(candidate)
+            || (Directory.Exists(candidate) && Directory.EnumerateFileSystemEntries(candidate).Any())
+            || reserved?.Any(p => string.Equals(Path.GetDirectoryName(p), candidate, StringComparison.OrdinalIgnoreCase)) == true;
     }
 
     /// <summary>
@@ -199,16 +228,21 @@ public static class MergePlanner
     /// "Each subfolder its own video": one plan per <see cref="Sections"/> entry, written as
     /// "&lt;subfolder&gt;.mkv" (or .mp4) into <paramref name="outputFolder"/>; loose videos take the course's name.
     /// </summary>
-    public static IReadOnlyList<MergePlan> CreatePerSubfolder(FolderAnalysis analysis, string outputFolder, HardwareReport? hardware, int? archiveQuality = null, bool mp4 = false)
+    public static IReadOnlyList<MergePlan> CreatePerSubfolder(
+        FolderAnalysis analysis, string outputFolder, HardwareReport? hardware, int? archiveQuality = null, bool mp4 = false, IReadOnlySet<string>? reserved = null)
     {
         var course = ParentAndName(analysis.Folder).Name;
+        // Grows as names are handed out: a subfolder may be called like the course, whose name the loose videos take.
+        var taken = new HashSet<string>(reserved ?? new HashSet<string>(), StringComparer.OrdinalIgnoreCase);
         return Sections(analysis)
             .Select(section =>
             {
-                var name = section.Folder == analysis.Folder ? course : Path.GetFileName(section.Folder);
-                var plan = Create(section, Path.Combine(outputFolder, name + (mp4 ? ".mp4" : ".mkv")), hardware, archiveQuality);
+                var loose = section.Folder == analysis.Folder;
+                var name = loose ? course : Path.GetFileName(section.Folder);
+                var output = FreePath(Path.Combine(outputFolder, name + (mp4 ? ".mp4" : ".mkv")), taken);
+                taken.Add(output);
                 // The title is the video's and the queue's name; keep the course in it so sections stay recognisable.
-                return name == course ? plan : plan with { Title = $"{course} › {name}" };
+                return Create(section, output, hardware, archiveQuality) with { Title = loose ? course : $"{course} › {name}" };
             })
             .ToList();
     }
@@ -245,16 +279,22 @@ public static class MergePlanner
         {
             var audio = usable
                 .Where(v => v.Info!.Audio is not null)
-                .GroupBy(v => (v.Info!.Audio!.Codec, v.Info.Audio.SampleRate, v.Info.Audio.Channels))
-                .MaxBy(g => g.Sum(v => v.Info!.Duration.Ticks))!.Key;
+                .Select(v => (Audio: FormatSignature.Of(v.Info!), v.Info!.Duration))
+                .GroupBy(v => (v.Audio.AudioCodec, v.Audio.SampleRate, v.Audio.Channels, v.Audio.AudioProfile))
+                .MaxBy(g => g.Sum(v => v.Duration.Ticks))!.Key;
             target = target with
             {
-                AudioCodec = audio.Codec,
+                AudioCodec = audio.AudioCodec,
+                AudioProfile = audio.AudioProfile,
                 SampleRate = audio.SampleRate,
                 Channels = audio.Channels,
                 AudioTimeBase = target.VideoTimeBase == MatroskaTimeBase ? MatroskaTimeBase : string.Create(CultureInfo.InvariantCulture, $"1/{audio.SampleRate}"),
             };
         }
+
+        // Our AAC encoder writes LC. If anything has to be converted (or gets silence), an HE-AAC majority can't stay.
+        if (target.AudioProfile is not null && usable.Any(v => !FormatSignature.Of(v.Info!).AudioMatches(target)))
+            target = target with { AudioProfile = null };
 
         if (archiveQuality is not null)
         {
@@ -300,12 +340,22 @@ public static class MergePlanner
             container = Container(target)!;
         }
 
+        // The joined file has one HEVC header, the first part's; H.264 gets its parameter sets repeated in the stream by
+        // the demuxer, HEVC doesn't, and a lecture from another encoder would decode as garbage. So unless every part
+        // is known to share a header, each one is re-wrapped with its own parameter sets in the stream. (Archive mode
+        // makes all parts with one encoder.)
+        var inBandHevc = archiveQuality is null && target.VideoCodec == "hevc"
+            && usable.Select(v => FormatSignature.Of(v.Info!).VideoMatches(target) ? v.Info!.Video!.ExtradataHash ?? v.File.FullPath : "encoded").Distinct().Count() > 1;
+
         var workDirectory = outputPath + FolderScanner.WorkDirectorySuffix;
         var extension = container.Value.Format == "mp4" ? ".mp4" : ".mkv";
         var quality = archiveQuality ?? (encoder is null ? 0 : EncoderPresets.TransparentQuality(encoder));
         var segments = usable
-            .Select((video, i) => Segment(video, Path.Combine(workDirectory, $"{i + 1:0000}{extension}"), target, container.Value, encoder, capability, quality, archiveQuality is not null))
+            .Select((video, i) => Segment(
+                video, Path.Combine(workDirectory, $"{i + 1:0000}{extension}"), target, container.Value, encoder, capability, quality,
+                encodeAll: archiveQuality is not null, inBandHevc))
             .ToList();
+        var (tracks, extractions) = SubtitleTracksFor(usable, workDirectory);
 
         return new MergePlan(
             analysis.Folder,
@@ -314,14 +364,16 @@ public static class MergePlanner
             target,
             encoder?.Id,
             segments,
-            SubtitleTracksFor(usable),
+            tracks,
             analysis.Videos.Where(v => !v.IsUsable).Select(v => v.File.RelativePath).ToList(),
-            archiveQuality);
+            archiveQuality,
+            Extractions: extractions.Count == 0 ? null : extractions,
+            InBandHevc: inBandHevc);
     }
 
     private static MergeSegment Segment(
         AnalyzedVideo video, string encodedPath, FormatSignature target, (string Format, string? Timescale) container,
-        EncoderDefinition? encoder, EncoderCapability? capability, int quality, bool encodeAll)
+        EncoderDefinition? encoder, EncoderCapability? capability, int quality, bool encodeAll, bool inBandHevc)
     {
         var info = video.Info!;
         var own = FormatSignature.Of(info);
@@ -331,7 +383,7 @@ public static class MergePlanner
         // reach the MKV header, so another encoder's HEVC between ours could decode as garbage.
         var action = encodeAll || !own.VideoMatches(target) ? SegmentAction.EncodeVideo
             : !own.AudioMatches(target) ? SegmentAction.EncodeAudio
-            : !lined || !own.TimeBaseMatches(target) ? SegmentAction.Remux
+            : !lined || inBandHevc || !own.TimeBaseMatches(target) ? SegmentAction.Remux
             : SegmentAction.Copy;
 
         var title = string.Join(" › ", Path.ChangeExtension(video.File.RelativePath, null).Split(Path.DirectorySeparatorChar));
@@ -346,13 +398,13 @@ public static class MergePlanner
             info.Duration,
             action,
             encodedPath,
-            Arguments(video, action, target, container, encoder, capability, quality, encodedPath + ".partial"),
+            Arguments(video, action, target, container, encoder, capability, quality, inBandHevc, encodedPath + ".partial"),
             Estimate(info, action, target, capability));
     }
 
     private static List<string> Arguments(
         AnalyzedVideo video, SegmentAction action, FormatSignature target, (string Format, string? Timescale) container,
-        EncoderDefinition? encoder, EncoderCapability? capability, int quality, string output)
+        EncoderDefinition? encoder, EncoderCapability? capability, int quality, bool inBandHevc, string output)
     {
         var info = video.Info!;
         var silence = target.AudioCodec is not null && info.Audio is null;
@@ -374,10 +426,15 @@ public static class MergePlanner
                     $"scale={target.Width}:{target.Height}:force_original_aspect_ratio=decrease,pad={target.Width}:{target.Height}:(ow-iw)/2:(oh-ih)/2,setsar=1")]);
             }
             args.AddRange(["-pix_fmt", encoder.IsHardware && target.PixelFormat == "yuv420p10le" ? "p010le" : target.PixelFormat]);
+            // Encoders write Annex B, which the other filter passes through untouched.
+            if (inBandHevc)
+                args.AddRange(["-bsf:v", "dump_extra"]);
         }
         else
         {
             args.AddRange(["-c:v", "copy"]);
+            if (inBandHevc)
+                args.AddRange(["-bsf:v", "hevc_mp4toannexb"]);
         }
 
         if (target.AudioCodec is null)
@@ -396,6 +453,9 @@ public static class MergePlanner
         args.AddRange(["-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1"]);
         if (container.Timescale is { } timescale)
             args.AddRange(["-video_track_timescale", timescale]);
+        // A copy keeps the source's tag, and under hvc1 the MP4 muxer strips the parameter sets just put in the stream.
+        if (inBandHevc && container.Format == "mp4")
+            args.AddRange(["-tag:v", "hev1"]);
         args.AddRange(["-f", container.Format, output]);
         return args;
     }
@@ -452,18 +512,36 @@ public static class MergePlanner
             .FirstOrDefault();
     }
 
-    /// <summary>One track per language found anywhere in the folder: English, Turkish, others, then unlabelled.</summary>
-    private static List<SubtitleTrack> SubtitleTracksFor(List<AnalyzedVideo> videos) =>
-        videos
-            .SelectMany(v => v.File.Subtitles.Select(s => s.Language))
+    /// <summary>
+    /// One track per language found anywhere in the folder: English, Turkish, others, then unlabelled. A subtitle file
+    /// wins over one embedded in the video; embedded ones are written to the work folder first.
+    /// </summary>
+    private static (List<SubtitleTrack> Tracks, List<SubtitleExtraction> Extractions) SubtitleTracksFor(List<AnalyzedVideo> videos, string workDirectory)
+    {
+        var extractions = new List<SubtitleExtraction>();
+        var tracks = videos
+            .SelectMany(v => v.File.Subtitles.Select(s => s.Language).Concat((v.Info!.TextSubtitles ?? []).Select(s => s.Language)))
             .Distinct()
             .OrderBy(language => language switch { "en" => 0, "tr" => 1, "" => 3, _ => 2 })
             .ThenBy(language => language, StringComparer.Ordinal)
             .Select(language => new SubtitleTrack(
                 language,
                 language switch { "en" => "English", "tr" => "Türkçe", "" => "Altyazı", _ => language.ToUpperInvariant() },
-                videos.Select(v => v.File.Subtitles.FirstOrDefault(s => s.Language == language)?.FullPath).ToList()))
+                videos.Select((v, i) => FileFor(v, i, language)).ToList()))
             .ToList();
+        return (tracks, extractions);
+
+        string? FileFor(AnalyzedVideo video, int index, string language)
+        {
+            if (video.File.Subtitles.FirstOrDefault(s => s.Language == language) is { } file)
+                return file.FullPath;
+            if (video.Info!.TextSubtitles?.FirstOrDefault(s => s.Language == language) is not { } embedded)
+                return null;
+            var output = Path.Combine(workDirectory, string.Create(CultureInfo.InvariantCulture, $"embedded-{index + 1:0000}-{embedded.Index}.srt"));
+            extractions.Add(new SubtitleExtraction(video.File.FullPath, embedded.Index, output));
+            return output;
+        }
+    }
 
     private static string Layout(int channels) => channels switch
     {
